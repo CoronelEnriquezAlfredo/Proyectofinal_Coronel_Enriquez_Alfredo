@@ -1,0 +1,34 @@
+apiVersion: v1
+items:
+- apiVersion: monitoring.coreos.com/v1
+  kind: ServiceMonitor
+  metadata:
+    annotations:
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"monitoring.coreos.com/v1","kind":"ServiceMonitor","metadata":{"annotations":{},"labels":{"app.kubernetes.io/instance":"nubemex-ai-studio","release":"prometheus"},"name":"nubemex-microservices-monitor","namespace":"ai-apps"},"spec":{"endpoints":[{"interval":"15s","path":"/metrics","port":"http"}],"selector":{"matchExpressions":[{"key":"app","operator":"In","values":["frontend-service","auth-billing-service","ai-gateway-service","mail-service"]}]}}}
+    creationTimestamp: "2026-12-04T11:45:59Z"
+    generation: 1
+    labels:
+      app.kubernetes.io/instance: nubemex-ai-studio
+      release: prometheus
+    name: nubemex-microservices-monitor
+    namespace: ai-apps
+    resourceVersion: "100030"
+    uid: 68fa9f3f-5d33-413c-935f-0597abc2a427
+  spec:
+    endpoints:
+    - interval: 15s
+      path: /metrics
+      port: http
+    selector:
+      matchExpressions:
+      - key: app
+        operator: In
+        values:
+        - frontend-service
+        - auth-billing-service
+        - ai-gateway-service
+        - mail-service
+kind: List
+metadata:
+  resourceVersion: ""

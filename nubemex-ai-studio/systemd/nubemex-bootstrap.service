@@ -1,0 +1,14 @@
+[Unit]
+Description=NubeMex AI Studio Kubernetes Bootstrap & Health Check Daemon
+After=network-online.target containerd.service kubelet.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nubemex-bootstrap.sh
+RemainAfterExit=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

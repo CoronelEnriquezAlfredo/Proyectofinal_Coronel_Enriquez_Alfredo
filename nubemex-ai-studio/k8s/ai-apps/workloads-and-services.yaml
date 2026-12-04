@@ -1,0 +1,1146 @@
+apiVersion: v1
+items:
+- apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    annotations:
+      deployment.kubernetes.io/revision: "1"
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"annotations":{},"labels":{"app.kubernetes.io/instance":"nubemex-ai-studio"},"name":"ai-gateway-service","namespace":"ai-apps"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"ai-gateway-service"}},"template":{"metadata":{"labels":{"app":"ai-gateway-service"}},"spec":{"containers":[{"env":[{"name":"PORT","value":"8002"},{"name":"POSTGRES_HOST","value":"10.96.128.6"},{"name":"AUTH_SERVICE_URL","value":"http://auth-billing-service.ai-apps.svc.cluster.local:8001"},{"name":"MAIL_SERVICE_URL","value":"http://mail-service.ai-apps.svc.cluster.local:8003"},{"name":"OLLAMA_URL","value":"http://10.109.62.204:11434"},{"name":"OLLAMA_MODEL","value":"qwen2.5:0.5b"}],"envFrom":[{"secretRef":{"name":"postgres-credentials"}}],"image":"alfrecoronel/nubemex-ai-gateway:latest","imagePullPolicy":"Always","livenessProbe":{"httpGet":{"path":"/health","port":8002},"initialDelaySeconds":8,"periodSeconds":15},"name":"ai-gateway","ports":[{"containerPort":8002}],"readinessProbe":{"httpGet":{"path":"/health","port":8002},"initialDelaySeconds":3,"periodSeconds":10},"resources":{"limits":{"cpu":"300m","memory":"256Mi"},"requests":{"cpu":"50m","memory":"64Mi"}}}]}}}}
+    creationTimestamp: "2026-12-04T12:21:06Z"
+    generation: 1
+    labels:
+      app.kubernetes.io/instance: nubemex-ai-studio
+    name: ai-gateway-service
+    namespace: ai-apps
+    resourceVersion: "108523"
+    uid: 823c2268-63a7-41ed-b5f3-f66ca3ad3a98
+  spec:
+    progressDeadlineSeconds: 600
+    replicas: 1
+    revisionHistoryLimit: 10
+    selector:
+      matchLabels:
+        app: ai-gateway-service
+    strategy:
+      rollingUpdate:
+        maxSurge: 25%
+        maxUnavailable: 25%
+      type: RollingUpdate
+    template:
+      metadata:
+        creationTimestamp: null
+        labels:
+          app: ai-gateway-service
+      spec:
+        containers:
+        - env:
+          - name: PORT
+            value: "8002"
+          - name: POSTGRES_HOST
+            value: 10.96.128.6
+          - name: AUTH_SERVICE_URL
+            value: http://auth-billing-service.ai-apps.svc.cluster.local:8001
+          - name: MAIL_SERVICE_URL
+            value: http://mail-service.ai-apps.svc.cluster.local:8003
+          - name: OLLAMA_URL
+            value: http://10.109.62.204:11434
+          - name: OLLAMA_MODEL
+            value: qwen2.5:0.5b
+          envFrom:
+          - secretRef:
+              name: postgres-credentials
+          image: alfrecoronel/nubemex-ai-gateway:latest
+          imagePullPolicy: Always
+          livenessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /health
+              port: 8002
+              scheme: HTTP
+            initialDelaySeconds: 8
+            periodSeconds: 15
+            successThreshold: 1
+            timeoutSeconds: 1
+          name: ai-gateway
+          ports:
+          - containerPort: 8002
+            protocol: TCP
+          readinessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /health
+              port: 8002
+              scheme: HTTP
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 1
+          resources:
+            limits:
+              cpu: 300m
+              memory: 256Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+        dnsPolicy: ClusterFirst
+        restartPolicy: Always
+        schedulerName: default-scheduler
+        securityContext: {}
+        terminationGracePeriodSeconds: 30
+  status:
+    conditions:
+    - lastTransitionTime: "2026-12-04T12:21:07Z"
+      lastUpdateTime: "2026-12-04T12:21:07Z"
+      message: Deployment does not have minimum availability.
+      reason: MinimumReplicasUnavailable
+      status: "False"
+      type: Available
+    - lastTransitionTime: "2026-12-04T12:21:06Z"
+      lastUpdateTime: "2026-12-04T12:21:07Z"
+      message: ReplicaSet "ai-gateway-service-856fb54cc5" is progressing.
+      reason: ReplicaSetUpdated
+      status: "True"
+      type: Progressing
+    observedGeneration: 1
+    replicas: 1
+    unavailableReplicas: 1
+    updatedReplicas: 1
+- apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    annotations:
+      deployment.kubernetes.io/revision: "7"
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"annotations":{},"name":"ai-worker","namespace":"ai-apps"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"ai-worker"}},"template":{"metadata":{"labels":{"app":"ai-worker"}},"spec":{"containers":[{"args":["--mode","worker"],"env":[{"name":"POSTGRES_HOST","value":"postgres.ai-apps.svc.cluster.local"},{"name":"REDIS_HOST","value":"redis.ai-apps.svc.cluster.local"},{"name":"OLLAMA_URL","value":"http://ollama.ai-apps.svc.cluster.local:11434"},{"name":"OLLAMA_MODEL","value":"qwen2.5:0.5b"}],"envFrom":[{"secretRef":{"name":"telegram-bot-secret"}},{"secretRef":{"name":"postgres-credentials"}}],"image":"alfrecoronel/telegram-ollama-bot:latest","name":"worker"}]}}}}
+    creationTimestamp: "2026-12-04T07:58:20Z"
+    generation: 7
+    name: ai-worker
+    namespace: ai-apps
+    resourceVersion: "70102"
+    uid: 0a6f8928-f6b6-4c13-a57c-5bede44da2aa
+  spec:
+    progressDeadlineSeconds: 600
+    replicas: 1
+    revisionHistoryLimit: 10
+    selector:
+      matchLabels:
+        app: ai-worker
+    strategy:
+      rollingUpdate:
+        maxSurge: 25%
+        maxUnavailable: 25%
+      type: RollingUpdate
+    template:
+      metadata:
+        annotations:
+          kubectl.kubernetes.io/restartedAt: "2026-12-04T09:41:37Z"
+        creationTimestamp: null
+        labels:
+          app: ai-worker
+      spec:
+        containers:
+        - args:
+          - --mode
+          - worker
+          env:
+          - name: POSTGRES_HOST
+            value: postgres.ai-apps.svc.cluster.local
+          - name: REDIS_HOST
+            value: redis.ai-apps.svc.cluster.local
+          - name: OLLAMA_URL
+            value: http://ollama.ai-apps.svc.cluster.local:11434
+          - name: OLLAMA_MODEL
+            value: qwen2.5:0.5b
+          - name: REDIS_PORT
+            value: "6379"
+          envFrom:
+          - secretRef:
+              name: telegram-bot-secret
+          - secretRef:
+              name: postgres-credentials
+          image: alfrecoronel/telegram-ollama-bot:latest
+          imagePullPolicy: Always
+          name: worker
+          resources: {}
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+        dnsPolicy: ClusterFirst
+        restartPolicy: Always
+        schedulerName: default-scheduler
+        securityContext: {}
+        terminationGracePeriodSeconds: 30
+  status:
+    availableReplicas: 1
+    conditions:
+    - lastTransitionTime: "2026-12-04T08:42:43Z"
+      lastUpdateTime: "2026-12-04T08:42:43Z"
+      message: Deployment has minimum availability.
+      reason: MinimumReplicasAvailable
+      status: "True"
+      type: Available
+    - lastTransitionTime: "2026-12-04T08:19:08Z"
+      lastUpdateTime: "2026-12-04T09:41:43Z"
+      message: ReplicaSet "ai-worker-6988d8c7fb" has successfully progressed.
+      reason: NewReplicaSetAvailable
+      status: "True"
+      type: Progressing
+    observedGeneration: 7
+    readyReplicas: 1
+    replicas: 1
+    updatedReplicas: 1
+- apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    annotations:
+      deployment.kubernetes.io/revision: "1"
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"annotations":{},"labels":{"app.kubernetes.io/instance":"nubemex-ai-studio"},"name":"auth-billing-service","namespace":"ai-apps"},"spec":{"replicas":2,"selector":{"matchLabels":{"app":"auth-billing-service"}},"template":{"metadata":{"labels":{"app":"auth-billing-service"}},"spec":{"containers":[{"env":[{"name":"PORT","value":"8001"},{"name":"POSTGRES_HOST","value":"10.96.128.6"},{"name":"MAIL_SERVICE_URL","value":"http://mail-service.ai-apps.svc.cluster.local:8003"}],"envFrom":[{"secretRef":{"name":"postgres-credentials"}}],"image":"alfrecoronel/nubemex-auth-billing:latest","imagePullPolicy":"Always","livenessProbe":{"httpGet":{"path":"/health","port":8001},"initialDelaySeconds":8,"periodSeconds":15},"name":"auth-billing","ports":[{"containerPort":8001}],"readinessProbe":{"httpGet":{"path":"/health","port":8001},"initialDelaySeconds":3,"periodSeconds":10},"resources":{"limits":{"cpu":"250m","memory":"192Mi"},"requests":{"cpu":"50m","memory":"64Mi"}}}]}}}}
+    creationTimestamp: "2026-12-04T12:21:06Z"
+    generation: 1
+    labels:
+      app.kubernetes.io/instance: nubemex-ai-studio
+    name: auth-billing-service
+    namespace: ai-apps
+    resourceVersion: "108521"
+    uid: 4723e3b6-a343-48f0-a895-141f4b8ab513
+  spec:
+    progressDeadlineSeconds: 600
+    replicas: 2
+    revisionHistoryLimit: 10
+    selector:
+      matchLabels:
+        app: auth-billing-service
+    strategy:
+      rollingUpdate:
+        maxSurge: 25%
+        maxUnavailable: 25%
+      type: RollingUpdate
+    template:
+      metadata:
+        creationTimestamp: null
+        labels:
+          app: auth-billing-service
+      spec:
+        containers:
+        - env:
+          - name: PORT
+            value: "8001"
+          - name: POSTGRES_HOST
+            value: 10.96.128.6
+          - name: MAIL_SERVICE_URL
+            value: http://mail-service.ai-apps.svc.cluster.local:8003
+          envFrom:
+          - secretRef:
+              name: postgres-credentials
+          image: alfrecoronel/nubemex-auth-billing:latest
+          imagePullPolicy: Always
+          livenessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /health
+              port: 8001
+              scheme: HTTP
+            initialDelaySeconds: 8
+            periodSeconds: 15
+            successThreshold: 1
+            timeoutSeconds: 1
+          name: auth-billing
+          ports:
+          - containerPort: 8001
+            protocol: TCP
+          readinessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /health
+              port: 8001
+              scheme: HTTP
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 1
+          resources:
+            limits:
+              cpu: 250m
+              memory: 192Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+        dnsPolicy: ClusterFirst
+        restartPolicy: Always
+        schedulerName: default-scheduler
+        securityContext: {}
+        terminationGracePeriodSeconds: 30
+  status:
+    conditions:
+    - lastTransitionTime: "2026-12-04T12:21:07Z"
+      lastUpdateTime: "2026-12-04T12:21:07Z"
+      message: Deployment does not have minimum availability.
+      reason: MinimumReplicasUnavailable
+      status: "False"
+      type: Available
+    - lastTransitionTime: "2026-12-04T12:21:06Z"
+      lastUpdateTime: "2026-12-04T12:21:07Z"
+      message: ReplicaSet "auth-billing-service-5d4cf568f4" is progressing.
+      reason: ReplicaSetUpdated
+      status: "True"
+      type: Progressing
+    observedGeneration: 1
+    replicas: 2
+    unavailableReplicas: 2
+    updatedReplicas: 2
+- apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    annotations:
+      deployment.kubernetes.io/revision: "7"
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"annotations":{},"name":"bot-web","namespace":"ai-apps"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"bot-web"}},"template":{"metadata":{"labels":{"app":"bot-web"}},"spec":{"containers":[{"args":["pip install --no-cache-dir psycopg[binary]==3.2.3 redis==5.2.0 requests==2.32.3 \u0026\u0026 python -u /app/web_demo.py"],"command":["/bin/sh","-c"],"env":[{"name":"POSTGRES_HOST","value":"postgres.ai-apps.svc.cluster.local"},{"name":"REDIS_HOST","value":"redis.ai-apps.svc.cluster.local"},{"name":"REDIS_PORT","value":"6379"},{"name":"OLLAMA_URL","value":"http://ollama.ai-apps.svc.cluster.local:11434"},{"name":"OLLAMA_MODEL","value":"qwen2.5:0.5b"},{"name":"WEB_PORT","value":"8080"}],"envFrom":[{"secretRef":{"name":"postgres-credentials"}}],"image":"python:3.12-slim","name":"web","ports":[{"containerPort":8080}],"volumeMounts":[{"mountPath":"/app","name":"code"}]}],"volumes":[{"configMap":{"name":"web-demo-code"},"name":"code"}]}}}}
+    creationTimestamp: "2026-12-04T09:36:03Z"
+    generation: 7
+    name: bot-web
+    namespace: ai-apps
+    resourceVersion: "80239"
+    uid: 3405ab7b-3f1a-42a3-a0b0-06db96279231
+  spec:
+    progressDeadlineSeconds: 600
+    replicas: 1
+    revisionHistoryLimit: 10
+    selector:
+      matchLabels:
+        app: bot-web
+    strategy:
+      rollingUpdate:
+        maxSurge: 25%
+        maxUnavailable: 25%
+      type: RollingUpdate
+    template:
+      metadata:
+        annotations:
+          kubectl.kubernetes.io/restartedAt: "2026-12-04T10:28:02Z"
+        creationTimestamp: null
+        labels:
+          app: bot-web
+      spec:
+        containers:
+        - args:
+          - pip install --no-cache-dir psycopg[binary]==3.2.3 redis==5.2.0 requests==2.32.3
+            && python -u /app/web_demo.py
+          command:
+          - /bin/sh
+          - -c
+          env:
+          - name: POSTGRES_HOST
+            value: postgres.ai-apps.svc.cluster.local
+          - name: REDIS_HOST
+            value: redis.ai-apps.svc.cluster.local
+          - name: REDIS_PORT
+            value: "6379"
+          - name: OLLAMA_URL
+            value: http://ollama.ai-apps.svc.cluster.local:11434
+          - name: OLLAMA_MODEL
+            value: qwen2.5:0.5b
+          - name: WEB_PORT
+            value: "8080"
+          envFrom:
+          - secretRef:
+              name: postgres-credentials
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          name: web
+          ports:
+          - containerPort: 8080
+            protocol: TCP
+          resources: {}
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          volumeMounts:
+          - mountPath: /app
+            name: code
+        dnsPolicy: ClusterFirst
+        restartPolicy: Always
+        schedulerName: default-scheduler
+        securityContext: {}
+        terminationGracePeriodSeconds: 30
+        volumes:
+        - configMap:
+            defaultMode: 420
+            name: web-demo-code
+          name: code
+  status:
+    availableReplicas: 1
+    conditions:
+    - lastTransitionTime: "2026-12-04T09:46:14Z"
+      lastUpdateTime: "2026-12-04T09:46:14Z"
+      message: Deployment has minimum availability.
+      reason: MinimumReplicasAvailable
+      status: "True"
+      type: Available
+    - lastTransitionTime: "2026-12-04T09:36:03Z"
+      lastUpdateTime: "2026-12-04T10:28:04Z"
+      message: ReplicaSet "bot-web-6887d46964" has successfully progressed.
+      reason: NewReplicaSetAvailable
+      status: "True"
+      type: Progressing
+    observedGeneration: 7
+    readyReplicas: 1
+    replicas: 1
+    updatedReplicas: 1
+- apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    annotations:
+      deployment.kubernetes.io/revision: "1"
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"annotations":{},"labels":{"app.kubernetes.io/instance":"nubemex-ai-studio"},"name":"frontend-service","namespace":"ai-apps"},"spec":{"replicas":2,"selector":{"matchLabels":{"app":"frontend-service"}},"template":{"metadata":{"labels":{"app":"frontend-service"}},"spec":{"containers":[{"env":[{"name":"PORT","value":"8080"},{"name":"AUTH_SERVICE_URL","value":"http://auth-billing-service.ai-apps.svc.cluster.local:8001"},{"name":"AI_SERVICE_URL","value":"http://ai-gateway-service.ai-apps.svc.cluster.local:8002"},{"name":"MAIL_SERVICE_URL","value":"http://mail-service.ai-apps.svc.cluster.local:8003"},{"name":"OLLAMA_MODEL","value":"qwen2.5:0.5b"}],"image":"alfrecoronel/nubemex-frontend:latest","imagePullPolicy":"Always","livenessProbe":{"httpGet":{"path":"/health","port":8080},"initialDelaySeconds":8,"periodSeconds":15},"name":"frontend","ports":[{"containerPort":8080}],"readinessProbe":{"httpGet":{"path":"/health","port":8080},"initialDelaySeconds":3,"periodSeconds":10},"resources":{"limits":{"cpu":"250m","memory":"192Mi"},"requests":{"cpu":"50m","memory":"64Mi"}}}]}}}}
+    creationTimestamp: "2026-12-04T12:21:01Z"
+    generation: 1
+    labels:
+      app.kubernetes.io/instance: nubemex-ai-studio
+    name: frontend-service
+    namespace: ai-apps
+    resourceVersion: "108418"
+    uid: cce4aaf2-7367-4087-a3cb-aa1ef8a2744a
+  spec:
+    progressDeadlineSeconds: 600
+    replicas: 2
+    revisionHistoryLimit: 10
+    selector:
+      matchLabels:
+        app: frontend-service
+    strategy:
+      rollingUpdate:
+        maxSurge: 25%
+        maxUnavailable: 25%
+      type: RollingUpdate
+    template:
+      metadata:
+        creationTimestamp: null
+        labels:
+          app: frontend-service
+      spec:
+        containers:
+        - env:
+          - name: PORT
+            value: "8080"
+          - name: AUTH_SERVICE_URL
+            value: http://auth-billing-service.ai-apps.svc.cluster.local:8001
+          - name: AI_SERVICE_URL
+            value: http://ai-gateway-service.ai-apps.svc.cluster.local:8002
+          - name: MAIL_SERVICE_URL
+            value: http://mail-service.ai-apps.svc.cluster.local:8003
+          - name: OLLAMA_MODEL
+            value: qwen2.5:0.5b
+          image: alfrecoronel/nubemex-frontend:latest
+          imagePullPolicy: Always
+          livenessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /health
+              port: 8080
+              scheme: HTTP
+            initialDelaySeconds: 8
+            periodSeconds: 15
+            successThreshold: 1
+            timeoutSeconds: 1
+          name: frontend
+          ports:
+          - containerPort: 8080
+            protocol: TCP
+          readinessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /health
+              port: 8080
+              scheme: HTTP
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 1
+          resources:
+            limits:
+              cpu: 250m
+              memory: 192Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+        dnsPolicy: ClusterFirst
+        restartPolicy: Always
+        schedulerName: default-scheduler
+        securityContext: {}
+        terminationGracePeriodSeconds: 30
+  status:
+    conditions:
+    - lastTransitionTime: "2026-12-04T12:21:01Z"
+      lastUpdateTime: "2026-12-04T12:21:01Z"
+      message: Deployment does not have minimum availability.
+      reason: MinimumReplicasUnavailable
+      status: "False"
+      type: Available
+    - lastTransitionTime: "2026-12-04T12:21:01Z"
+      lastUpdateTime: "2026-12-04T12:21:01Z"
+      message: ReplicaSet "frontend-service-859c86bb67" is progressing.
+      reason: ReplicaSetUpdated
+      status: "True"
+      type: Progressing
+    observedGeneration: 1
+    replicas: 2
+    unavailableReplicas: 2
+    updatedReplicas: 2
+- apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    annotations:
+      deployment.kubernetes.io/revision: "1"
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"annotations":{},"labels":{"app.kubernetes.io/instance":"nubemex-ai-studio"},"name":"mail-service","namespace":"ai-apps"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"mail-service"}},"template":{"metadata":{"labels":{"app":"mail-service"}},"spec":{"containers":[{"env":[{"name":"PORT","value":"8003"},{"name":"POSTGRES_HOST","value":"10.96.128.6"},{"name":"REDIS_HOST","value":"10.99.186.120"}],"envFrom":[{"secretRef":{"name":"postgres-credentials"}}],"image":"alfrecoronel/nubemex-mail-service:latest","imagePullPolicy":"Always","livenessProbe":{"httpGet":{"path":"/health","port":8003},"initialDelaySeconds":8,"periodSeconds":15},"name":"mail-service","ports":[{"containerPort":8003}],"readinessProbe":{"httpGet":{"path":"/health","port":8003},"initialDelaySeconds":3,"periodSeconds":10},"resources":{"limits":{"cpu":"250m","memory":"192Mi"},"requests":{"cpu":"50m","memory":"64Mi"}}}]}}}}
+    creationTimestamp: "2026-12-04T12:21:06Z"
+    generation: 1
+    labels:
+      app.kubernetes.io/instance: nubemex-ai-studio
+    name: mail-service
+    namespace: ai-apps
+    resourceVersion: "108520"
+    uid: c0d44f20-db55-46b3-b71e-088db41b4dec
+  spec:
+    progressDeadlineSeconds: 600
+    replicas: 1
+    revisionHistoryLimit: 10
+    selector:
+      matchLabels:
+        app: mail-service
+    strategy:
+      rollingUpdate:
+        maxSurge: 25%
+        maxUnavailable: 25%
+      type: RollingUpdate
+    template:
+      metadata:
+        creationTimestamp: null
+        labels:
+          app: mail-service
+      spec:
+        containers:
+        - env:
+          - name: PORT
+            value: "8003"
+          - name: POSTGRES_HOST
+            value: 10.96.128.6
+          - name: REDIS_HOST
+            value: 10.99.186.120
+          envFrom:
+          - secretRef:
+              name: postgres-credentials
+          image: alfrecoronel/nubemex-mail-service:latest
+          imagePullPolicy: Always
+          livenessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /health
+              port: 8003
+              scheme: HTTP
+            initialDelaySeconds: 8
+            periodSeconds: 15
+            successThreshold: 1
+            timeoutSeconds: 1
+          name: mail-service
+          ports:
+          - containerPort: 8003
+            protocol: TCP
+          readinessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /health
+              port: 8003
+              scheme: HTTP
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 1
+          resources:
+            limits:
+              cpu: 250m
+              memory: 192Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+        dnsPolicy: ClusterFirst
+        restartPolicy: Always
+        schedulerName: default-scheduler
+        securityContext: {}
+        terminationGracePeriodSeconds: 30
+  status:
+    conditions:
+    - lastTransitionTime: "2026-12-04T12:21:07Z"
+      lastUpdateTime: "2026-12-04T12:21:07Z"
+      message: Deployment does not have minimum availability.
+      reason: MinimumReplicasUnavailable
+      status: "False"
+      type: Available
+    - lastTransitionTime: "2026-12-04T12:21:06Z"
+      lastUpdateTime: "2026-12-04T12:21:07Z"
+      message: ReplicaSet "mail-service-8c6789597" is progressing.
+      reason: ReplicaSetUpdated
+      status: "True"
+      type: Progressing
+    observedGeneration: 1
+    replicas: 1
+    unavailableReplicas: 1
+    updatedReplicas: 1
+- apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    annotations:
+      deployment.kubernetes.io/revision: "1"
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"annotations":{},"name":"ollama","namespace":"ai-apps"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"ollama"}},"template":{"metadata":{"labels":{"app":"ollama"}},"spec":{"containers":[{"image":"ollama/ollama:latest","name":"ollama","ports":[{"containerPort":11434}],"volumeMounts":[{"mountPath":"/root/.ollama","name":"ollama-data"}]}],"volumes":[{"name":"ollama-data","persistentVolumeClaim":{"claimName":"ollama-models-pvc"}}]}}}}
+    creationTimestamp: "2026-12-04T07:13:42Z"
+    generation: 1
+    name: ollama
+    namespace: ai-apps
+    resourceVersion: "39447"
+    uid: a5cd37ec-117b-418b-80af-0833573a63ad
+  spec:
+    progressDeadlineSeconds: 600
+    replicas: 1
+    revisionHistoryLimit: 10
+    selector:
+      matchLabels:
+        app: ollama
+    strategy:
+      rollingUpdate:
+        maxSurge: 25%
+        maxUnavailable: 25%
+      type: RollingUpdate
+    template:
+      metadata:
+        creationTimestamp: null
+        labels:
+          app: ollama
+      spec:
+        containers:
+        - image: ollama/ollama:latest
+          imagePullPolicy: Always
+          name: ollama
+          ports:
+          - containerPort: 11434
+            protocol: TCP
+          resources: {}
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          volumeMounts:
+          - mountPath: /root/.ollama
+            name: ollama-data
+        dnsPolicy: ClusterFirst
+        restartPolicy: Always
+        schedulerName: default-scheduler
+        securityContext: {}
+        terminationGracePeriodSeconds: 30
+        volumes:
+        - name: ollama-data
+          persistentVolumeClaim:
+            claimName: ollama-models-pvc
+  status:
+    availableReplicas: 1
+    conditions:
+    - lastTransitionTime: "2026-12-04T07:24:47Z"
+      lastUpdateTime: "2026-12-04T07:24:47Z"
+      message: Deployment has minimum availability.
+      reason: MinimumReplicasAvailable
+      status: "True"
+      type: Available
+    - lastTransitionTime: "2026-12-04T07:13:42Z"
+      lastUpdateTime: "2026-12-04T07:24:47Z"
+      message: ReplicaSet "ollama-54f8f8d464" has successfully progressed.
+      reason: NewReplicaSetAvailable
+      status: "True"
+      type: Progressing
+    observedGeneration: 1
+    readyReplicas: 1
+    replicas: 1
+    updatedReplicas: 1
+- apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    annotations:
+      deployment.kubernetes.io/revision: "1"
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"annotations":{},"name":"postgres","namespace":"ai-apps"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"postgres"}},"template":{"metadata":{"labels":{"app":"postgres"}},"spec":{"containers":[{"env":[{"name":"PGDATA","value":"/var/lib/postgresql/data/pgdata"}],"envFrom":[{"secretRef":{"name":"postgres-credentials"}}],"image":"postgres:16-alpine","name":"postgres","ports":[{"containerPort":5432}],"volumeMounts":[{"mountPath":"/var/lib/postgresql/data","name":"pgdata"}]}],"volumes":[{"name":"pgdata","persistentVolumeClaim":{"claimName":"postgres-data-pvc"}}]}}}}
+    creationTimestamp: "2026-12-04T07:16:08Z"
+    generation: 1
+    name: postgres
+    namespace: ai-apps
+    resourceVersion: "39504"
+    uid: b1446f59-c193-4da4-8db9-6abf21b6fa56
+  spec:
+    progressDeadlineSeconds: 600
+    replicas: 1
+    revisionHistoryLimit: 10
+    selector:
+      matchLabels:
+        app: postgres
+    strategy:
+      rollingUpdate:
+        maxSurge: 25%
+        maxUnavailable: 25%
+      type: RollingUpdate
+    template:
+      metadata:
+        creationTimestamp: null
+        labels:
+          app: postgres
+      spec:
+        containers:
+        - env:
+          - name: PGDATA
+            value: /var/lib/postgresql/data/pgdata
+          envFrom:
+          - secretRef:
+              name: postgres-credentials
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          name: postgres
+          ports:
+          - containerPort: 5432
+            protocol: TCP
+          resources: {}
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          volumeMounts:
+          - mountPath: /var/lib/postgresql/data
+            name: pgdata
+        dnsPolicy: ClusterFirst
+        restartPolicy: Always
+        schedulerName: default-scheduler
+        securityContext: {}
+        terminationGracePeriodSeconds: 30
+        volumes:
+        - name: pgdata
+          persistentVolumeClaim:
+            claimName: postgres-data-pvc
+  status:
+    availableReplicas: 1
+    conditions:
+    - lastTransitionTime: "2026-12-04T07:16:08Z"
+      lastUpdateTime: "2026-12-04T07:24:47Z"
+      message: ReplicaSet "postgres-764b9b5988" has successfully progressed.
+      reason: NewReplicaSetAvailable
+      status: "True"
+      type: Progressing
+    - lastTransitionTime: "2026-12-04T07:24:59Z"
+      lastUpdateTime: "2026-12-04T07:24:59Z"
+      message: Deployment has minimum availability.
+      reason: MinimumReplicasAvailable
+      status: "True"
+      type: Available
+    observedGeneration: 1
+    readyReplicas: 1
+    replicas: 1
+    updatedReplicas: 1
+- apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    annotations:
+      deployment.kubernetes.io/revision: "1"
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"annotations":{},"name":"redis","namespace":"ai-apps"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"redis"}},"template":{"metadata":{"labels":{"app":"redis"}},"spec":{"containers":[{"command":["redis-server","--appendonly","yes"],"image":"redis:7-alpine","name":"redis","ports":[{"containerPort":6379}],"volumeMounts":[{"mountPath":"/data","name":"redis-data"}]}],"volumes":[{"name":"redis-data","persistentVolumeClaim":{"claimName":"redis-data-pvc"}}]}}}}
+    creationTimestamp: "2026-12-04T07:15:52Z"
+    generation: 1
+    name: redis
+    namespace: ai-apps
+    resourceVersion: "38794"
+    uid: 2673dbd4-6f02-4b97-bc3a-7200c9072e4f
+  spec:
+    progressDeadlineSeconds: 600
+    replicas: 1
+    revisionHistoryLimit: 10
+    selector:
+      matchLabels:
+        app: redis
+    strategy:
+      rollingUpdate:
+        maxSurge: 25%
+        maxUnavailable: 25%
+      type: RollingUpdate
+    template:
+      metadata:
+        creationTimestamp: null
+        labels:
+          app: redis
+      spec:
+        containers:
+        - command:
+          - redis-server
+          - --appendonly
+          - "yes"
+          image: redis:7-alpine
+          imagePullPolicy: IfNotPresent
+          name: redis
+          ports:
+          - containerPort: 6379
+            protocol: TCP
+          resources: {}
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          volumeMounts:
+          - mountPath: /data
+            name: redis-data
+        dnsPolicy: ClusterFirst
+        restartPolicy: Always
+        schedulerName: default-scheduler
+        securityContext: {}
+        terminationGracePeriodSeconds: 30
+        volumes:
+        - name: redis-data
+          persistentVolumeClaim:
+            claimName: redis-data-pvc
+  status:
+    availableReplicas: 1
+    conditions:
+    - lastTransitionTime: "2026-12-04T07:21:54Z"
+      lastUpdateTime: "2026-12-04T07:21:54Z"
+      message: Deployment has minimum availability.
+      reason: MinimumReplicasAvailable
+      status: "True"
+      type: Available
+    - lastTransitionTime: "2026-12-04T07:15:52Z"
+      lastUpdateTime: "2026-12-04T07:21:54Z"
+      message: ReplicaSet "redis-5f9fd7769c" has successfully progressed.
+      reason: NewReplicaSetAvailable
+      status: "True"
+      type: Progressing
+    observedGeneration: 1
+    readyReplicas: 1
+    replicas: 1
+    updatedReplicas: 1
+- apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    annotations:
+      deployment.kubernetes.io/revision: "13"
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"annotations":{},"name":"telegram-bot","namespace":"ai-apps"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"telegram-bot"}},"template":{"metadata":{"labels":{"app":"telegram-bot"}},"spec":{"containers":[{"args":["--mode","bot"],"env":[{"name":"POSTGRES_HOST","value":"postgres.ai-apps.svc.cluster.local"},{"name":"REDIS_HOST","value":"redis.ai-apps.svc.cluster.local"}],"envFrom":[{"secretRef":{"name":"telegram-bot-secret"}},{"secretRef":{"name":"postgres-credentials"}}],"image":"alfrecoronel/telegram-ollama-bot:latest","name":"bot"}]}}}}
+    creationTimestamp: "2026-12-04T07:58:19Z"
+    generation: 14
+    name: telegram-bot
+    namespace: ai-apps
+    resourceVersion: "71251"
+    uid: bf75bd79-f60a-4a2f-8374-2cd3490af75b
+  spec:
+    progressDeadlineSeconds: 600
+    replicas: 0
+    revisionHistoryLimit: 10
+    selector:
+      matchLabels:
+        app: telegram-bot
+    strategy:
+      rollingUpdate:
+        maxSurge: 25%
+        maxUnavailable: 25%
+      type: RollingUpdate
+    template:
+      metadata:
+        annotations:
+          kubectl.kubernetes.io/restartedAt: "2026-12-04T09:41:37Z"
+        creationTimestamp: null
+        labels:
+          app: telegram-bot
+      spec:
+        containers:
+        - args:
+          - --mode
+          - bot
+          env:
+          - name: POSTGRES_HOST
+            value: postgres.ai-apps.svc.cluster.local
+          - name: REDIS_HOST
+            value: redis.ai-apps.svc.cluster.local
+          - name: REDIS_PORT
+            value: "6379"
+          - name: TELEGRAM_BOT_TOKEN
+            valueFrom:
+              secretKeyRef:
+                key: TELEGRAM_BOT_TOKEN
+                name: telegram-bot-secret
+          envFrom:
+          - secretRef:
+              name: telegram-bot-secret
+          - secretRef:
+              name: postgres-credentials
+          image: alfrecoronel/telegram-ollama-bot:latest
+          imagePullPolicy: Always
+          name: bot
+          resources: {}
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+        dnsPolicy: ClusterFirst
+        restartPolicy: Always
+        schedulerName: default-scheduler
+        securityContext: {}
+        terminationGracePeriodSeconds: 30
+  status:
+    conditions:
+    - lastTransitionTime: "2026-12-04T08:42:42Z"
+      lastUpdateTime: "2026-12-04T08:42:42Z"
+      message: Deployment has minimum availability.
+      reason: MinimumReplicasAvailable
+      status: "True"
+      type: Available
+    - lastTransitionTime: "2026-12-04T08:19:20Z"
+      lastUpdateTime: "2026-12-04T09:41:45Z"
+      message: ReplicaSet "telegram-bot-66d58f969b" has successfully progressed.
+      reason: NewReplicaSetAvailable
+      status: "True"
+      type: Progressing
+    observedGeneration: 14
+- apiVersion: v1
+  kind: Service
+  metadata:
+    annotations:
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"v1","kind":"Service","metadata":{"annotations":{},"labels":{"app.kubernetes.io/instance":"nubemex-ai-studio"},"name":"ai-gateway-service","namespace":"ai-apps"},"spec":{"ports":[{"port":8002,"targetPort":8002}],"selector":{"app":"ai-gateway-service"}}}
+    creationTimestamp: "2026-12-04T10:59:48Z"
+    labels:
+      app.kubernetes.io/instance: nubemex-ai-studio
+    name: ai-gateway-service
+    namespace: ai-apps
+    resourceVersion: "99964"
+    uid: cd9827bc-ffa1-4358-bb35-072507547f02
+  spec:
+    clusterIP: 10.96.217.86
+    clusterIPs:
+    - 10.96.217.86
+    internalTrafficPolicy: Cluster
+    ipFamilies:
+    - IPv4
+    ipFamilyPolicy: SingleStack
+    ports:
+    - port: 8002
+      protocol: TCP
+      targetPort: 8002
+    selector:
+      app: ai-gateway-service
+    sessionAffinity: None
+    type: ClusterIP
+  status:
+    loadBalancer: {}
+- apiVersion: v1
+  kind: Service
+  metadata:
+    annotations:
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"v1","kind":"Service","metadata":{"annotations":{},"labels":{"app.kubernetes.io/instance":"nubemex-ai-studio"},"name":"auth-billing-service","namespace":"ai-apps"},"spec":{"ports":[{"port":8001,"targetPort":8001}],"selector":{"app":"auth-billing-service"}}}
+    creationTimestamp: "2026-12-04T10:59:48Z"
+    labels:
+      app.kubernetes.io/instance: nubemex-ai-studio
+    name: auth-billing-service
+    namespace: ai-apps
+    resourceVersion: "99965"
+    uid: c3e81bf5-d04f-4041-b5b9-786133cdfc5e
+  spec:
+    clusterIP: 10.108.87.54
+    clusterIPs:
+    - 10.108.87.54
+    internalTrafficPolicy: Cluster
+    ipFamilies:
+    - IPv4
+    ipFamilyPolicy: SingleStack
+    ports:
+    - port: 8001
+      protocol: TCP
+      targetPort: 8001
+    selector:
+      app: auth-billing-service
+    sessionAffinity: None
+    type: ClusterIP
+  status:
+    loadBalancer: {}
+- apiVersion: v1
+  kind: Service
+  metadata:
+    annotations:
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"v1","kind":"Service","metadata":{"annotations":{},"name":"bot-web","namespace":"ai-apps"},"spec":{"ports":[{"port":80,"targetPort":8080}],"selector":{"app":"bot-web"}}}
+    creationTimestamp: "2026-12-04T09:36:03Z"
+    name: bot-web
+    namespace: ai-apps
+    resourceVersion: "68578"
+    uid: 949776b0-442e-48df-82af-b32a4c8b74f8
+  spec:
+    clusterIP: 10.100.190.44
+    clusterIPs:
+    - 10.100.190.44
+    internalTrafficPolicy: Cluster
+    ipFamilies:
+    - IPv4
+    ipFamilyPolicy: SingleStack
+    ports:
+    - port: 80
+      protocol: TCP
+      targetPort: 8080
+    selector:
+      app: bot-web
+    sessionAffinity: None
+    type: ClusterIP
+  status:
+    loadBalancer: {}
+- apiVersion: v1
+  kind: Service
+  metadata:
+    annotations:
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"v1","kind":"Service","metadata":{"annotations":{},"labels":{"app.kubernetes.io/instance":"nubemex-ai-studio"},"name":"frontend-service","namespace":"ai-apps"},"spec":{"ports":[{"port":80,"targetPort":8080}],"selector":{"app":"frontend-service"}}}
+    creationTimestamp: "2026-12-04T10:59:48Z"
+    labels:
+      app.kubernetes.io/instance: nubemex-ai-studio
+    name: frontend-service
+    namespace: ai-apps
+    resourceVersion: "99962"
+    uid: 3cf376de-03a8-4d4d-8d85-3e138be90518
+  spec:
+    clusterIP: 10.101.218.141
+    clusterIPs:
+    - 10.101.218.141
+    internalTrafficPolicy: Cluster
+    ipFamilies:
+    - IPv4
+    ipFamilyPolicy: SingleStack
+    ports:
+    - port: 80
+      protocol: TCP
+      targetPort: 8080
+    selector:
+      app: frontend-service
+    sessionAffinity: None
+    type: ClusterIP
+  status:
+    loadBalancer: {}
+- apiVersion: v1
+  kind: Service
+  metadata:
+    annotations:
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"v1","kind":"Service","metadata":{"annotations":{},"labels":{"app.kubernetes.io/instance":"nubemex-ai-studio"},"name":"mail-service","namespace":"ai-apps"},"spec":{"ports":[{"port":8003,"targetPort":8003}],"selector":{"app":"mail-service"}}}
+    creationTimestamp: "2026-12-04T10:59:48Z"
+    labels:
+      app.kubernetes.io/instance: nubemex-ai-studio
+    name: mail-service
+    namespace: ai-apps
+    resourceVersion: "99963"
+    uid: 360eeb8f-a283-45a2-bc39-5b53c0d35487
+  spec:
+    clusterIP: 10.104.198.164
+    clusterIPs:
+    - 10.104.198.164
+    internalTrafficPolicy: Cluster
+    ipFamilies:
+    - IPv4
+    ipFamilyPolicy: SingleStack
+    ports:
+    - port: 8003
+      protocol: TCP
+      targetPort: 8003
+    selector:
+      app: mail-service
+    sessionAffinity: None
+    type: ClusterIP
+  status:
+    loadBalancer: {}
+- apiVersion: v1
+  kind: Service
+  metadata:
+    annotations:
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"v1","kind":"Service","metadata":{"annotations":{},"name":"ollama","namespace":"ai-apps"},"spec":{"ports":[{"port":11434,"targetPort":11434}],"selector":{"app":"ollama"},"type":"ClusterIP"}}
+    creationTimestamp: "2026-12-04T07:13:42Z"
+    name: ollama
+    namespace: ai-apps
+    resourceVersion: "36924"
+    uid: f8cd9839-1066-46f6-95aa-668ceb8fb3fe
+  spec:
+    clusterIP: 10.109.62.204
+    clusterIPs:
+    - 10.109.62.204
+    internalTrafficPolicy: Cluster
+    ipFamilies:
+    - IPv4
+    ipFamilyPolicy: SingleStack
+    ports:
+    - port: 11434
+      protocol: TCP
+      targetPort: 11434
+    selector:
+      app: ollama
+    sessionAffinity: None
+    type: ClusterIP
+  status:
+    loadBalancer: {}
+- apiVersion: v1
+  kind: Service
+  metadata:
+    annotations:
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"v1","kind":"Service","metadata":{"annotations":{},"name":"postgres","namespace":"ai-apps"},"spec":{"ports":[{"port":5432,"targetPort":5432}],"selector":{"app":"postgres"},"type":"ClusterIP"}}
+    creationTimestamp: "2026-12-04T07:16:08Z"
+    name: postgres
+    namespace: ai-apps
+    resourceVersion: "37488"
+    uid: 2accac5e-44ff-438f-b60e-429effb5fd3c
+  spec:
+    clusterIP: 10.96.128.6
+    clusterIPs:
+    - 10.96.128.6
+    internalTrafficPolicy: Cluster
+    ipFamilies:
+    - IPv4
+    ipFamilyPolicy: SingleStack
+    ports:
+    - port: 5432
+      protocol: TCP
+      targetPort: 5432
+    selector:
+      app: postgres
+    sessionAffinity: None
+    type: ClusterIP
+  status:
+    loadBalancer: {}
+- apiVersion: v1
+  kind: Service
+  metadata:
+    annotations:
+      kubectl.kubernetes.io/last-applied-configuration: |
+        {"apiVersion":"v1","kind":"Service","metadata":{"annotations":{},"name":"redis","namespace":"ai-apps"},"spec":{"ports":[{"port":6379,"targetPort":6379}],"selector":{"app":"redis"},"type":"ClusterIP"}}
+    creationTimestamp: "2026-12-04T07:15:52Z"
+    name: redis
+    namespace: ai-apps
+    resourceVersion: "37414"
+    uid: 5e510887-b485-4255-879f-8322a04455bc
+  spec:
+    clusterIP: 10.99.186.120
+    clusterIPs:
+    - 10.99.186.120
+    internalTrafficPolicy: Cluster
+    ipFamilies:
+    - IPv4
+    ipFamilyPolicy: SingleStack
+    ports:
+    - port: 6379
+      protocol: TCP
+      targetPort: 6379
+    selector:
+      app: redis
+    sessionAffinity: None
+    type: ClusterIP
+  status:
+    loadBalancer: {}
+kind: List
+metadata:
+  resourceVersion: ""

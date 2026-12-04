@@ -1,0 +1,690 @@
+apiVersion: v1
+data:
+  ai_app.py: |
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json, os, time, urllib.request
+    from urllib.parse import urlparse
+    from telemetry import setup_logger, get_tracer
+
+    SERVICE_NAME = "ai-gateway-service"
+    PORT = int(os.environ.get("PORT", "8002"))
+    OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama.ai-apps.svc.cluster.local:11434")
+    OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:0.5b")
+
+    logger = setup_logger(SERVICE_NAME)
+    tracer = get_tracer(SERVICE_NAME)
+    HTTP_COUNTS = {}
+    LATENCY_SUM = 0.0
+    LATENCY_CNT = 0
+
+    def call_ollama(prompt: str) -> str:
+    payload = json.dumps({"model": OLLAMA_MODEL, "prompt": prompt, "stream": False}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{OLLAMA_URL}/api/generate",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return data.get("response", "")
+
+    class Handler(BaseHTTPRequestHandler):
+    def _send_json(self, code: int, payload: dict):
+        raw = json.dumps(payload, default=str).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _record(self, path: str, code: int, elapsed: float):
+        global LATENCY_SUM, LATENCY_CNT
+        HTTP_COUNTS[(path, code)] = HTTP_COUNTS.get((path, code), 0) + 1
+        LATENCY_SUM += elapsed
+        LATENCY_CNT += 1
+
+    def do_GET(self):
+        t0 = time.time()
+        path = urlparse(self.path).path
+        if path == "/health":
+            self._send_json(200, {"status": "ok", "service": SERVICE_NAME, "model": OLLAMA_MODEL})
+            self._record(path, 200, time.time() - t0)
+            return
+        if path == "/metrics":
+            lines = ["# HELP http_requests_total Total HTTP requests", "# TYPE http_requests_total counter"]
+            for (p, c), v in HTTP_COUNTS.items():
+                lines.append(f'http_requests_total{{service="{SERVICE_NAME}",path="{p}",status="{c}"}} {v}')
+            avg = (LATENCY_SUM / LATENCY_CNT) if LATENCY_CNT else 0.0
+            lines.append(f'http_request_duration_seconds_sum{{service="{SERVICE_NAME}"}} {LATENCY_SUM:.6f}')
+            lines.append(f'http_request_duration_seconds_count{{service="{SERVICE_NAME}"}} {LATENCY_CNT}')
+            lines.append(f'http_request_duration_seconds_avg{{service="{SERVICE_NAME}"}} {avg:.6f}')
+            raw = ("\n".join(lines) + "\n").encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            self._record(path, 200, time.time() - t0)
+            return
+        self._send_json(404, {"error": "not found"})
+        self._record(path, 404, time.time() - t0)
+
+    def do_POST(self):
+        t0 = time.time()
+        path = urlparse(self.path).path
+        length = int(self.headers.get("Content-Length", "0"))
+        data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        prompt = data.get("prompt") or data.get("message") or ""
+        if path in ("/generate", "/chat", "/api/ai/chat", "/api/ai/generate"):
+            try:
+                reply = call_ollama(prompt)
+                self._send_json(200, {"ok": True, "model": OLLAMA_MODEL, "response": reply})
+                self._record(path, 200, time.time() - t0)
+            except Exception as exc:
+                logger.error(f"ai-gateway error: {exc}")
+                self._send_json(502, {"error": str(exc)})
+                self._record(path, 502, time.time() - t0)
+            return
+        self._send_json(404, {"error": "not found"})
+        self._record(path, 404, time.time() - t0)
+
+    if __name__ == "__main__":
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+  auth_app.py: |
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import hashlib, json, os, time
+    from urllib.parse import urlparse
+    import psycopg, redis
+    from telemetry import setup_logger, get_tracer
+
+    SERVICE_NAME = "auth-billing-service"
+    PORT = int(os.environ.get("PORT", "8001"))
+    DB_HOST = os.environ.get("POSTGRES_HOST", "postgres.ai-apps.svc.cluster.local")
+    DB_PORT = int(os.environ.get("POSTGRES_PORT", "5432"))
+    DB_NAME = os.environ.get("POSTGRES_DB", "telegram_ai")
+    DB_USER = os.environ.get("POSTGRES_USER", "ai_admin")
+    DB_PASS = os.environ.get("POSTGRES_PASSWORD", "")
+    REDIS_HOST = os.environ.get("REDIS_HOST", "redis.ai-apps.svc.cluster.local")
+    REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
+
+    logger = setup_logger(SERVICE_NAME)
+    tracer = get_tracer(SERVICE_NAME)
+    HTTP_COUNTS = {}
+    LATENCY_SUM = 0.0
+    LATENCY_CNT = 0
+
+    PLANS = {
+    "Starter": {"credits": 10, "price": "Gratis"},
+    "Pro": {"credits": 50, "price": "$299/mes"},
+    "Enterprise": {"credits": 200, "price": "$899/mes"},
+    }
+
+    def get_db():
+    return psycopg.connect(host=DB_HOST, port=DB_PORT, dbname=DB_NAME, user=DB_USER, password=DB_PASS)
+
+    def get_redis():
+    return redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+
+    def init_db():
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS saas_users (
+                    id SERIAL PRIMARY KEY,
+                    email TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    plan TEXT NOT NULL DEFAULT 'Starter',
+                    credits INT NOT NULL DEFAULT 10,
+                    created_at TIMESTAMP DEFAULT NOW()
+                );
+            """)
+        conn.commit()
+
+    def hash_pw(pw: str) -> str:
+    return hashlib.sha256(pw.encode("utf-8")).hexdigest()
+
+    class Handler(BaseHTTPRequestHandler):
+    def _send_json(self, code: int, payload: dict):
+        raw = json.dumps(payload, default=str).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _record(self, path: str, code: int, elapsed: float):
+        global LATENCY_SUM, LATENCY_CNT
+        HTTP_COUNTS[(path, code)] = HTTP_COUNTS.get((path, code), 0) + 1
+        LATENCY_SUM += elapsed
+        LATENCY_CNT += 1
+
+    def do_GET(self):
+        t0 = time.time()
+        path = urlparse(self.path).path
+        if path == "/health":
+            self._send_json(200, {"status": "ok", "service": SERVICE_NAME})
+            self._record(path, 200, time.time() - t0)
+            return
+        if path == "/metrics":
+            lines = ["# HELP http_requests_total Total HTTP requests", "# TYPE http_requests_total counter"]
+            for (p, c), v in HTTP_COUNTS.items():
+                lines.append(f'http_requests_total{{service="{SERVICE_NAME}",path="{p}",status="{c}"}} {v}')
+            avg = (LATENCY_SUM / LATENCY_CNT) if LATENCY_CNT else 0.0
+            lines.append(f'http_request_duration_seconds_sum{{service="{SERVICE_NAME}"}} {LATENCY_SUM:.6f}')
+            lines.append(f'http_request_duration_seconds_count{{service="{SERVICE_NAME}"}} {LATENCY_CNT}')
+            lines.append(f'http_request_duration_seconds_avg{{service="{SERVICE_NAME}"}} {avg:.6f}')
+            raw = ("\n".join(lines) + "\n").encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            self._record(path, 200, time.time() - t0)
+            return
+        self._send_json(404, {"error": "not found"})
+        self._record(path, 404, time.time() - t0)
+
+    def do_POST(self):
+        t0 = time.time()
+        path = urlparse(self.path).path
+        length = int(self.headers.get("Content-Length", "0"))
+        data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        email = (data.get("email") or "").strip().lower()
+        pw = data.get("password") or ""
+        try:
+            if path == "/register":
+                if not email or not pw:
+                    self._send_json(400, {"error": "email and password required"})
+                    self._record(path, 400, time.time() - t0)
+                    return
+                with get_db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO saas_users (email, password_hash, plan, credits) VALUES (%s, %s, 'Starter', 10) RETURNING id, email, plan, credits",
+                            (email, hash_pw(pw)),
+                        )
+                        row = cur.fetchone()
+                    conn.commit()
+                self._send_json(200, {"ok": True, "user": {"id": row[0], "email": row[1], "plan": row[2], "credits": row[3]}})
+                self._record(path, 200, time.time() - t0)
+                return
+            if path == "/login":
+                with get_db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT id, email, password_hash, plan, credits FROM saas_users WHERE email = %s", (email,))
+                        row = cur.fetchone()
+                if not row or row[2] != hash_pw(pw):
+                    self._send_json(401, {"error": "invalid credentials"})
+                    self._record(path, 401, time.time() - t0)
+                    return
+                self._send_json(200, {"ok": True, "user": {"id": row[0], "email": row[1], "plan": row[3], "credits": row[4]}})
+                self._record(path, 200, time.time() - t0)
+                return
+            if path == "/plan":
+                plan = data.get("plan") or "Starter"
+                info = PLANS.get(plan, PLANS["Starter"])
+                with get_db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE saas_users SET plan = %s, credits = %s WHERE email = %s RETURNING email, plan, credits",
+                            (plan, info["credits"], email),
+                        )
+                        row = cur.fetchone()
+                    conn.commit()
+                if not row:
+                    self._send_json(404, {"error": "user not found"})
+                    self._record(path, 404, time.time() - t0)
+                    return
+                self._send_json(200, {"ok": True, "user": {"email": row[0], "plan": row[1], "credits": row[2]}})
+                self._record(path, 200, time.time() - t0)
+                return
+        except Exception as exc:
+            logger.error(f"auth-billing error: {exc}")
+            self._send_json(500, {"error": str(exc)})
+            self._record(path, 500, time.time() - t0)
+            return
+        self._send_json(404, {"error": "not found"})
+        self._record(path, 404, time.time() - t0)
+
+    if __name__ == "__main__":
+    for _ in range(15):
+        try:
+            init_db()
+            break
+        except Exception:
+            time.sleep(2)
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+  frontend_app.py: |
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json, os, time
+    from urllib.parse import urlparse
+    from telemetry import setup_logger, http_json
+
+    SERVICE_NAME = "frontend-service"
+    PORT = int(os.environ.get("PORT", "8080"))
+    AUTH_URL = os.environ.get("AUTH_SERVICE_URL", "http://auth-billing-service:8001")
+    AI_URL = os.environ.get("AI_SERVICE_URL", "http://ai-gateway-service:8002")
+    MAIL_URL = os.environ.get("MAIL_SERVICE_URL", "http://mail-service:8003")
+    OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:0.5b")
+
+    logger = setup_logger(SERVICE_NAME)
+    HTTP_COUNTS = {}
+    LATENCY_SUM = 0.0
+    LATENCY_CNT = 0
+
+    HTML_PAGE = """<!doctype html>
+    <html lang="es">
+    <head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width,initial-scale=1"/>
+    <title>NubeMex AI Studio</title>
+    <style>
+      *{box-sizing:border-box}body{margin:0;font-family:'Segoe UI',system-ui,sans-serif;background:#0b0f19;color:#ececec}.hidden{display:none!important}button{cursor:pointer;font-family:inherit}
+      .auth-bg{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;background:radial-gradient(circle at 20% 20%,#1e1b4b 0%,#090d16 60%)}
+      .auth-card{width:100%;max-width:440px;background:#111827;border:1px solid #263147;border-radius:18px;padding:28px}
+      .brand-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px}.brand-head h1{margin:0;font-size:20px;font-weight:800;color:#fff}.brand-pill{background:#10a37f;color:#fff;font-size:11px;font-weight:700;padding:3px 10px;border-radius:999px}
+      .auth-tabs{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:#090d16;padding:4px;border-radius:11px;margin-bottom:18px}.auth-tab{text-align:center;padding:9px;border-radius:8px;font-size:13px;font-weight:700;color:#9ca3af;cursor:pointer}.auth-tab.active{background:#1f2937;color:#fff}
+      .field-lbl{display:block;font-size:12px;color:#9ca3af;font-weight:600;margin-bottom:4px}.auth-inp{width:100%;padding:11px 13px;border-radius:10px;border:1px solid #374151;background:#090d16;color:#f9fafb;font-size:13.5px;margin-bottom:12px}
+      .plan-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:4px 0 16px}.plan-opt{border:1px solid #374151;border-radius:10px;padding:10px 6px;text-align:center;background:#090d16;cursor:pointer}.plan-opt.active{border-color:#10a37f;background:rgba(16,163,127,0.14)}.plan-opt strong{display:block;font-size:13px;color:#fff}.plan-opt small{font-size:11px;color:#9ca3af}
+      .btn-primary{width:100%;padding:11px;border:none;border-radius:10px;background:#10a37f;color:#fff;font-weight:700;font-size:14px}
+      .hub-bg{min-height:100vh;padding:32px 20px;background:radial-gradient(circle at 80% 10%,#172554 0%,#090d16 55%)}.hub-container{max-width:960px;margin:0 auto}
+      .hub-top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;background:#111827;border:1px solid #263147;border-radius:14px;padding:14px 20px;margin-bottom:24px}
+      .hub-cards{display:grid;grid-template-columns:1fr 1fr;gap:20px}@media(max-width:760px){.hub-cards{grid-template-columns:1fr}}
+      .hub-tile{background:#111827;border:1px solid #263147;border-radius:18px;padding:28px;cursor:pointer}.hub-tile:hover{border-color:#38bdf8}.hub-tile h2{margin:10px 0 8px;font-size:20px}.hub-tile p{margin:0 0 18px;color:#9ca3af;font-size:14px;line-height:1.5}
+      .plan-bar{margin-top:22px;background:#111827;border:1px solid #263147;border-radius:14px;padding:16px 20px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
+      .mini-btn{padding:8px 13px;border-radius:9px;border:1px solid #374151;background:#1f2937;color:#f3f4f6;font-size:12.5px;font-weight:600}.mini-btn.green{background:#10a37f;border-color:#10a37f;color:#fff}
+      .gpt-layout{display:flex;height:100vh;width:100vw;overflow:hidden;background:#212121;color:#ececec}.gpt-sidebar{width:265px;background:#171717;display:flex;flex-direction:column;padding:12px;border-right:1px solid #2a2a2a;flex-shrink:0}
+      .gpt-new-btn{display:flex;align-items:center;justify-content:space-between;width:100%;padding:10px 12px;border-radius:10px;border:1px solid #333;background:transparent;color:#ececec;font-size:13.5px;font-weight:600;margin-bottom:14px}
+      .gpt-history{flex:1;overflow-y:auto}.gpt-chat-item{padding:9px 11px;border-radius:8px;font-size:13px;color:#d1d5db;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:2px}.gpt-chat-item.active,.gpt-chat-item:hover{background:#262626;color:#fff}
+      .gpt-side-foot{border-top:1px solid #2a2a2a;padding-top:10px;display:flex;flex-direction:column;gap:6px}.gpt-main{flex:1;display:flex;flex-direction:column;height:100vh;position:relative}
+      .gpt-topbar{height:54px;padding:0 20px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #2c2c2c}.gpt-tools{display:flex;gap:6px;flex-wrap:wrap}
+      .gpt-tool-chip{padding:5px 11px;border-radius:999px;font-size:12px;border:1px solid #3a3a3a;background:#2a2a2a;color:#d1d5db;cursor:pointer}.gpt-tool-chip.active{background:#10a37f;border-color:#10a37f;color:#fff;font-weight:600}
+      .gpt-scroll{flex:1;overflow-y:auto;padding:24px 16px 140px}.gpt-thread{max-width:760px;margin:0 auto}
+      .gpt-row-user{display:flex;justify-content:flex-end;margin-bottom:20px}.gpt-bubble-user{background:#2f2f2f;color:#ececec;padding:12px 16px;border-radius:18px;max-width:78%;font-size:14.5px;white-space:pre-wrap}
+      .gpt-row-ai{display:flex;gap:14px;align-items:flex-start;margin-bottom:22px}.gpt-avatar{width:30px;height:30px;border-radius:50%;background:#10a37f;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:13px;flex-shrink:0}.gpt-text-ai{flex:1;font-size:14.5px;line-height:1.65;white-space:pre-wrap}
+      .gpt-composer-wrap{position:absolute;bottom:0;left:0;right:0;background:linear-gradient(transparent,#212121 28%);padding:14px 16px 18px}.gpt-composer{max-width:760px;margin:0 auto;background:#2f2f2f;border:1px solid #424242;border-radius:24px;padding:8px 12px 8px 18px;display:flex;align-items:center;gap:10px}
+      .gpt-composer input{flex:1;background:transparent;border:none;color:#fff;font-size:14.5px;outline:none}.gpt-send-btn{width:34px;height:34px;border-radius:50%;border:none;background:#fff;color:#000;font-weight:900;font-size:16px}
+      .gm-layout{display:flex;flex-direction:column;height:100vh;width:100vw;background:#f6f8fc;color:#202124;overflow:hidden}.gm-header{height:64px;padding:8px 18px;display:flex;align-items:center;justify-content:space-between;background:#f6f8fc;border-bottom:1px solid #e0e4ec;gap:16px}
+      .gm-brand{display:flex;align-items:center;gap:10px}.gm-logo-box{width:34px;height:34px;border-radius:8px;background:linear-gradient(135deg,#ea4335,#fbbc05);color:#fff;font-weight:900;display:flex;align-items:center;justify-content:center;font-size:18px}
+      .gm-search{flex:1;max-width:680px;background:#eaf1fb;border-radius:24px;padding:0 16px;height:44px;display:flex;align-items:center;gap:10px}.gm-search input{flex:1;border:none;background:transparent;outline:none;font-size:14.5px;color:#202124}
+      .gm-nav-btn{padding:7px 13px;border-radius:18px;border:1px solid #dadce0;background:#fff;color:#3c4043;font-size:12.5px;font-weight:600}.gm-body{flex:1;display:flex;overflow:hidden}.gm-sidebar{width:240px;padding:12px;display:flex;flex-direction:column}
+      .gm-compose-btn{background:#c2e7ff;color:#001d35;border:none;border-radius:16px;padding:14px 20px;font-size:14px;font-weight:600;margin-bottom:14px;width:fit-content}.gm-folder{display:flex;justify-content:space-between;padding:9px 16px;border-radius:0 20px 20px 0;font-size:13.5px;cursor:pointer}.gm-folder.active{background:#d3e3fd;font-weight:700}
+      .gm-main-pane{flex:1;background:#fff;border-radius:16px;margin:0 16px 16px 0;border:1px solid #e0e4ec;display:flex;flex-direction:column;overflow:hidden}.gm-list{flex:1;overflow-y:auto}.gm-row{display:grid;grid-template-columns:210px 1fr 110px;align-items:center;gap:12px;padding:11px 18px;border-bottom:1px solid #f1f3f4;cursor:pointer;font-size:13.5px}.gm-row:hover{background:#f8fafd}
+      .gm-compose-modal{position:fixed;bottom:0;right:28px;width:450px;max-width:calc(100vw - 32px);background:#fff;border-radius:12px 12px 0 0;box-shadow:0 8px 30px rgba(0,0,0,0.28);border:1px solid #dadce0;z-index:50;display:flex;flex-direction:column}
+      .gm-modal-head{background:#f2f6fc;padding:10px 16px;border-radius:12px 12px 0 0;display:flex;justify-content:space-between;font-weight:700;color:#041e49}.gm-modal-inp,.gm-modal-txt{border:none;border-bottom:1px solid #f1f3f4;padding:10px 16px;font-size:13.5px;outline:none;color:#202124;font-family:inherit}.gm-modal-txt{height:180px;resize:none}
+      .gm-send-btn{background:#0b57d0;color:#fff;border:none;border-radius:18px;padding:9px 22px;font-weight:600;margin:10px 16px;width:fit-content}.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#323232;color:#fff;padding:10px 18px;border-radius:8px;font-size:13px;z-index:99}
+    </style>
+    </head>
+    <body>
+    <div id="toast" class="toast hidden"></div>
+    <div id="view-auth" class="auth-bg"><div class="auth-card"><div class="brand-head"><h1>NubeMex AI Studio</h1><span class="brand-pill">4 Microservicios</span></div><div class="auth-tabs"><div class="auth-tab active" id="tabLogin" onclick="switchAuth('login')">Iniciar Sesion</div><div class="auth-tab" id="tabReg" onclick="switchAuth('register')">Crear Cuenta</div></div><div id="formLogin"><label class="field-lbl">Correo</label><input id="loginEmail" class="auth-inp" type="email"/><label class="field-lbl">Contrasena</label><input id="loginPass" class="auth-inp" type="password"/><button class="btn-primary" onclick="doLogin()">Continuar</button></div><div id="formRegister" class="hidden"><label class="field-lbl">Nombre</label><input id="regName" class="auth-inp" type="text"/><label class="field-lbl">Correo</label><input id="regEmail" class="auth-inp" type="email"/><label class="field-lbl">Empresa</label><input id="regCompany" class="auth-inp" type="text"/><label class="field-lbl">Contrasena</label><input id="regPass" class="auth-inp" type="password"/><label class="field-lbl">Plan</label><div class="plan-grid"><div class="plan-opt active" data-plan="Starter" onclick="selectPlan(this)"><strong>Starter</strong><small>5 cred</small></div><div class="plan-opt" data-plan="Pro" onclick="selectPlan(this)"><strong>Pro</strong><small>15 cred</small></div><div class="plan-opt" data-plan="Enterprise" onclick="selectPlan(this)"><strong>Enterprise</strong><small>50 cred</small></div></div><button class="btn-primary" onclick="doRegister()">Crear Cuenta</button></div></div></div>
+    <div id="view-hub" class="hub-bg hidden"><div class="hub-container"><div class="hub-top"><div><strong id="hubWelcome">Hola</strong><div style="font-size:12.5px;color:#9ca3af;" id="hubSub">-</div></div><div style="display:flex;gap:8px;align-items:center;"><span style="background:#1f2937;padding:6px 12px;border-radius:999px;font-size:12px;">Plan: <strong id="hubPlan">-</strong></span><span style="background:#1f2937;padding:6px 12px;border-radius:999px;font-size:12px;">Creditos: <strong id="hubCredits">0</strong></span><button class="mini-btn" onclick="logout()">Salir</button></div></div><div class="hub-cards"><div class="hub-tile" onclick="openGPT()"><h2>NubeMex GPT (Ollama)</h2><p>Chat estilo ChatGPT con validacion por plan y guardado por correo.</p><button class="btn-primary" style="width:auto;">Abrir Chat IA</button></div><div class="hub-tile" onclick="openGmail()"><h2>NubeMex Mail (Interno)</h2><p>Buzon estilo Gmail con recibidos, enviados y redaccion.</p><button class="mini-btn">Abrir Correo</button></div></div><div class="plan-bar"><span style="font-size:13px;color:#9ca3af;">Cambiar plan:</span><div style="display:flex;gap:8px;"><button class="mini-btn" onclick="upgradePlan('Starter')">Starter (5)</button><button class="mini-btn" onclick="upgradePlan('Pro')">Pro (15)</button><button class="mini-btn green" onclick="upgradePlan('Enterprise')">Enterprise (50)</button></div></div></div></div>
+    <div id="view-gpt" class="gpt-layout hidden"><aside class="gpt-sidebar"><button class="gpt-new-btn" onclick="newGPTSession()"><span>+ Nuevo chat</span></button><div class="gpt-history" id="gptSessionList"></div><div class="gpt-side-foot"><button class="gpt-new-btn" style="margin:0;" onclick="openGmail()">Ir a NubeMex Mail</button><button class="gpt-new-btn" style="margin:0;" onclick="showView('hub')">Inicio</button></div></aside><main class="gpt-main"><div class="gpt-topbar"><div>NubeMex GPT (<strong id="gptTopCredits">0</strong> cred)</div><div class="gpt-tools"><div class="gpt-tool-chip active" data-tool="chat" onclick="setGPTTool(this)">Chat</div><div class="gpt-tool-chip" data-tool="email_gen" onclick="setGPTTool(this)">Redactor Correo</div><div class="gpt-tool-chip" data-tool="exec_summary" onclick="setGPTTool(this)">Resumen BI</div><button class="mini-btn" onclick="showView('hub')">Inicio</button></div></div><div class="gpt-scroll" id="gptScrollArea"><div class="gpt-thread" id="gptThread"></div></div><div class="gpt-composer-wrap"><form class="gpt-composer" onsubmit="sendGPTMessage(event)"><input id="gptInput" type="text" placeholder="Escribe un mensaje..." required/><button type="submit" class="gpt-send-btn">&uarr;</button></form></div></main></div>
+    <div id="view-gmail" class="gm-layout hidden"><header class="gm-header"><div class="gm-brand"><div class="gm-logo-box">M</div><strong>NubeMex Mail</strong></div><div class="gm-search"><input id="gmSearchInput" type="text" placeholder="Buscar correo..." oninput="renderGmailList()"/></div><div style="display:flex;gap:8px;"><button class="gm-nav-btn" onclick="openGPT()">Chat IA</button><button class="gm-nav-btn" onclick="showView('hub')">Inicio</button></div></header><div class="gm-body"><aside class="gm-sidebar"><button class="gm-compose-btn" onclick="openComposeModal()">Redactar</button><div class="gm-folder active" id="fld-inbox" onclick="setGmailFolder('inbox')"><span>Recibidos</span><span id="cnt-inbox">0</span></div><div class="gm-folder" id="fld-sent" onclick="setGmailFolder('sent')"><span>Enviados</span><span id="cnt-sent">0</span></div></aside><section class="gm-main-pane"><div class="gm-list" id="gmListView"></div></section></div><div id="gmComposeModal" class="gm-compose-modal hidden"><div class="gm-modal-head"><span>Mensaje nuevo</span><span style="cursor:pointer;" onclick="closeComposeModal()">&times;</span></div><input id="gmTo" class="gm-modal-inp" type="email" placeholder="Para"/><input id="gmSubj" class="gm-modal-inp" type="text" placeholder="Asunto"/><textarea id="gmBody" class="gm-modal-txt" placeholder="Mensaje..."></textarea><button class="gm-send-btn" onclick="sendGmail()">Enviar</button></div></div>
+    <script>
+    let currentUser=null,regPlan='Starter',activeTool='chat',currentSessionId='ses_'+Date.now(),currentSessionTitle='Nuevo chat',allMessages=[],gmailData={inbox:[],sent:[]},gmailFolder='inbox';
+    const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.remove('hidden');setTimeout(()=>t.classList.add('hidden'),4000)}
+    function showView(v){['auth','hub','gpt','gmail'].forEach(id=>document.getElementById('view-'+id).classList.add('hidden'));document.getElementById('view-'+v).classList.remove('hidden')}
+    function syncUserHeaders(){if(!currentUser)return;document.getElementById('hubWelcome').textContent='Hola, '+currentUser.full_name;document.getElementById('hubSub').textContent=currentUser.email+' ? '+currentUser.company;document.getElementById('hubPlan').textContent=currentUser.plan;document.getElementById('hubCredits').textContent=currentUser.credits;document.getElementById('gptTopCredits').textContent=currentUser.credits}
+    function switchAuth(m){document.getElementById('tabLogin').classList.toggle('active',m==='login');document.getElementById('tabReg').classList.toggle('active',m==='register');document.getElementById('formLogin').classList.toggle('hidden',m!=='login');document.getElementById('formRegister').classList.toggle('hidden',m!=='register')}
+    function selectPlan(el){document.querySelectorAll('.plan-opt').forEach(x=>x.classList.remove('active'));el.classList.add('active');regPlan=el.dataset.plan}
+    async function doRegister(){const r=await fetch('/api/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({full_name:document.getElementById('regName').value.trim(),email:document.getElementById('regEmail').value.trim(),company:document.getElementById('regCompany').value.trim(),password:document.getElementById('regPass').value,plan:regPlan})});const o=await r.json();if(!r.ok){showToast(o.error);return}currentUser=o.user;syncUserHeaders();showView('hub')}
+    async function doLogin(){const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:document.getElementById('loginEmail').value.trim(),password:document.getElementById('loginPass').value})});const o=await r.json();if(!r.ok){showToast(o.error);return}currentUser=o.user;syncUserHeaders();showView('hub')}
+    function logout(){currentUser=null;showView('auth')}
+    async function upgradePlan(p){const r=await fetch('/api/plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:currentUser.email,plan:p})});const o=await r.json();if(r.ok){currentUser=o.user;syncUserHeaders();showToast('Plan: '+p)}}
+    async function openGPT(){showView('gpt');await fetchGPTData(true)}
+    function newGPTSession(){currentSessionId='ses_'+Date.now();currentSessionTitle='Nuevo chat';renderGPTSidebar();renderGPTThread()}
+    function selectGPTSession(s,t){currentSessionId=s;currentSessionTitle=t;renderGPTSidebar();renderGPTThread()}
+    function setGPTTool(el){document.querySelectorAll('.gpt-tool-chip').forEach(x=>x.classList.remove('active'));el.classList.add('active');activeTool=el.dataset.tool}
+    async function fetchGPTData(pick=false){const r=await fetch('/api/ai/history?email='+encodeURIComponent(currentUser.email));const o=await r.json();if(o.user){currentUser=o.user;syncUserHeaders()}allMessages=o.messages||[];if(pick&&allMessages.length){const l=allMessages[allMessages.length-1];currentSessionId=l.session_id;currentSessionTitle=l.session_title}renderGPTSidebar();renderGPTThread()}
+    function renderGPTSidebar(){const map=new Map();allMessages.forEach(m=>{if(!map.has(m.session_id))map.set(m.session_id,m.session_title)});if(!map.has(currentSessionId))map.set(currentSessionId,currentSessionTitle);document.getElementById('gptSessionList').innerHTML=Array.from(map.entries()).reverse().map(([s,t])=>`<div class="gpt-chat-item ${s===currentSessionId?'active':''}" onclick="selectGPTSession('${esc(s)}','${esc(t)}')">${esc(t)}</div>`).join('')}
+    function renderGPTThread(){const msgs=allMessages.filter(m=>m.session_id===currentSessionId);document.getElementById('gptThread').innerHTML=msgs.map(m=>m.role==='user'?`<div class="gpt-row-user"><div class="gpt-bubble-user">${esc(m.content)}</div></div>`:`<div class="gpt-row-ai"><div class="gpt-avatar">AI</div><div class="gpt-text-ai">${esc(m.content)}</div></div>`).join('')||'<div style="text-align:center;color:#9ca3af;margin-top:15vh;">Envia un mensaje para iniciar.</div>';document.getElementById('gptScrollArea').scrollTop=1e9}
+    async function sendGPTMessage(e){e.preventDefault();const inp=document.getElementById('gptInput');const prompt=inp.value.trim();if(!prompt)return;if(currentSessionTitle==='Nuevo chat')currentSessionTitle=prompt.slice(0,32);inp.value='';allMessages.push({session_id:currentSessionId,session_title:currentSessionTitle,tool:activeTool,role:'user',content:prompt});renderGPTSidebar();renderGPTThread();const r=await fetch('/api/ai/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:currentUser.email,session_id:currentSessionId,session_title:currentSessionTitle,tool:activeTool,prompt})});const o=await r.json();if(!r.ok){allMessages.pop();renderGPTThread();showToast(o.error);return}currentUser=o.user;syncUserHeaders();await fetchGPTData(false)}
+    async function openGmail(){showView('gmail');await loadGmailData()}
+    async function loadGmailData(){const r=await fetch('/api/mail/inbox?email='+encodeURIComponent(currentUser.email));gmailData=await r.json();document.getElementById('cnt-inbox').textContent=gmailData.inbox.length;document.getElementById('cnt-sent').textContent=gmailData.sent.length;renderGmailList()}
+    function setGmailFolder(f){gmailFolder=f;document.getElementById('fld-inbox').classList.toggle('active',f==='inbox');document.getElementById('fld-sent').classList.toggle('active',f==='sent');renderGmailList()}
+    function renderGmailList(){const q=(document.getElementById('gmSearchInput').value||'').toLowerCase();const list=(gmailFolder==='sent'?gmailData.sent:gmailData.inbox).filter(m=>(m.subject||'').toLowerCase().includes(q)||(m.body||'').toLowerCase().includes(q)||(m.sender_email||'').toLowerCase().includes(q));document.getElementById('gmListView').innerHTML=list.map(m=>`<div class="gm-row"><div><strong>${esc(m.sender_email)}</strong></div><div><strong>${esc(m.subject)}</strong> ? ${esc((m.body||'').slice(0,70))}</div><div style="text-align:right;color:#5f6368;">${esc(m.created_at)}</div></div>`).join('')||'<div style="padding:30px;color:#5f6368;">Sin correos.</div>'}
+    function openComposeModal(){document.getElementById('gmComposeModal').classList.remove('hidden')}
+    function closeComposeModal(){document.getElementById('gmComposeModal').classList.add('hidden')}
+    async function sendGmail(){const r=await fetch('/api/mail/send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sender:currentUser.email,recipient:document.getElementById('gmTo').value.trim(),subject:document.getElementById('gmSubj').value.trim(),body:document.getElementById('gmBody').value.trim()})});const o=await r.json();if(!r.ok){showToast(o.error);return}closeComposeModal();showToast('Correo enviado');await loadGmailData()}
+    </script>
+    </body>
+    </html>"""
+
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send_json(self, code: int, payload: dict):
+            raw = json.dumps(payload, default=str).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _record(self, path: str, code: int, elapsed: float):
+            global LATENCY_SUM, LATENCY_CNT
+            HTTP_COUNTS[(path, code)] = HTTP_COUNTS.get((path, code), 0) + 1
+            LATENCY_SUM += elapsed
+            LATENCY_CNT += 1
+
+        def do_GET(self):
+            t0 = time.time()
+            parsed = urlparse(self.path)
+            if parsed.path == "/health":
+                self._send_json(200, {"status": "ok", "service": SERVICE_NAME})
+                self._record("/health", 200, time.time() - t0)
+                return
+            if parsed.path == "/metrics":
+                lines = ["# HELP http_requests_total Total HTTP requests", "# TYPE http_requests_total counter"]
+                for (p, c), v in HTTP_COUNTS.items():
+                    lines.append(f'http_requests_total{{service="{SERVICE_NAME}",path="{p}",status="{c}"}} {v}')
+                lines += [
+                    "# HELP http_request_duration_seconds_sum Total duration",
+                    "# TYPE http_request_duration_seconds_sum counter",
+                    f'http_request_duration_seconds_sum{{service="{SERVICE_NAME}"}} {LATENCY_SUM:.6f}',
+                    "# HELP http_request_duration_seconds_count Total count",
+                    "# TYPE http_request_duration_seconds_count counter",
+                    f'http_request_duration_seconds_count{{service="{SERVICE_NAME}"}} {LATENCY_CNT}',
+                ]
+                raw = ("\n".join(lines) + "\n").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if parsed.path == "/api/ai/history":
+                st, out = http_json("GET", f"{AI_URL}/history?{parsed.query}", timeout=10)
+                self._send_json(st, out)
+                self._record(parsed.path, st, time.time() - t0)
+                return
+            if parsed.path == "/api/mail/inbox":
+                st, out = http_json("GET", f"{MAIL_URL}/inbox?{parsed.query}", timeout=10)
+                self._send_json(st, out)
+                self._record(parsed.path, st, time.time() - t0)
+                return
+            raw = HTML_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            self._record("/", 200, time.time() - t0)
+
+        def do_POST(self):
+            t0 = time.time()
+            path = urlparse(self.path).path
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            route_map = {
+                "/api/register": f"{AUTH_URL}/register",
+                "/api/login": f"{AUTH_URL}/login",
+                "/api/plan": f"{AUTH_URL}/plan",
+                "/api/ai/chat": f"{AI_URL}/chat",
+                "/api/mail/send": f"{MAIL_URL}/send",
+            }
+            target = route_map.get(path)
+            if not target:
+                self._send_json(404, {"error": "Not found"})
+                self._record(path, 404, time.time() - t0)
+                return
+            try:
+                st, out = http_json("POST", target, body, timeout=180)
+                self._send_json(st, out)
+                self._record(path, st, time.time() - t0)
+            except Exception as exc:
+                logger.error(f"Error proxy {path}: {exc}")
+                self._send_json(502, {"error": str(exc)})
+                self._record(path, 502, time.time() - t0)
+
+        def log_message(self, format, *args):
+            return
+
+
+    if __name__ == "__main__":
+        logger.info(f"{SERVICE_NAME} escuchando en puerto {PORT}")
+        ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+  mail_app.py: |
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json, os, time
+    from urllib.parse import urlparse, unquote
+    import psycopg, redis
+    from telemetry import setup_logger, get_tracer
+
+    SERVICE_NAME = "mail-service"
+    PORT = int(os.environ.get("PORT", "8003"))
+    DB_HOST = os.environ.get("POSTGRES_HOST", "10.96.128.6")
+    DB_PORT = int(os.environ.get("POSTGRES_PORT", "5432"))
+    DB_NAME = os.environ.get("POSTGRES_DB", "telegram_ai")
+    DB_USER = os.environ.get("POSTGRES_USER", "ai_admin")
+    DB_PASS = os.environ.get("POSTGRES_PASSWORD", "")
+    REDIS_HOST = os.environ.get("REDIS_HOST", "10.99.186.120")
+    REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
+
+    logger = setup_logger(SERVICE_NAME)
+    tracer = get_tracer(SERVICE_NAME)
+    HTTP_COUNTS = {}
+    LATENCY_SUM = 0.0
+    LATENCY_CNT = 0
+    MAILS_SENT = {}
+
+    def get_db():
+        return psycopg.connect(host=DB_HOST, port=DB_PORT, dbname=DB_NAME, user=DB_USER, password=DB_PASS)
+
+    def get_redis():
+        return redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+
+    def init_db():
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS saas_emails (
+                        id SERIAL PRIMARY KEY,
+                        sender_email TEXT NOT NULL,
+                        recipient_email TEXT NOT NULL,
+                        subject TEXT NOT NULL,
+                        body TEXT NOT NULL,
+                        tag TEXT NOT NULL DEFAULT 'enviado',
+                        created_at TIMESTAMP DEFAULT NOW()
+                    );
+                """)
+            conn.commit()
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send_json(self, code: int, payload: dict):
+            raw = json.dumps(payload, default=str).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _record(self, path: str, code: int, elapsed: float):
+            global LATENCY_SUM, LATENCY_CNT
+            HTTP_COUNTS[(path, code)] = HTTP_COUNTS.get((path, code), 0) + 1
+            LATENCY_SUM += elapsed
+            LATENCY_CNT += 1
+
+        def do_GET(self):
+            t0 = time.time()
+            parsed = urlparse(self.path)
+            if parsed.path == "/health":
+                self._send_json(200, {"status": "ok", "service": SERVICE_NAME})
+                self._record("/health", 200, time.time() - t0)
+                return
+            if parsed.path == "/metrics":
+                lines = ["# HELP http_requests_total Total HTTP requests", "# TYPE http_requests_total counter"]
+                for (p, c), v in HTTP_COUNTS.items():
+                    lines.append(f'http_requests_total{{service="{SERVICE_NAME}",path="{p}",status="{c}"}} {v}')
+                lines += [
+                    "# HELP http_request_duration_seconds_sum Total duration",
+                    "# TYPE http_request_duration_seconds_sum counter",
+                    f'http_request_duration_seconds_sum{{service="{SERVICE_NAME}"}} {LATENCY_SUM:.6f}',
+                    "# HELP http_request_duration_seconds_count Total count",
+                    "# TYPE http_request_duration_seconds_count counter",
+                    f'http_request_duration_seconds_count{{service="{SERVICE_NAME}"}} {LATENCY_CNT}',
+                    "# HELP nubemex_emails_dispatched_total Emails stored by tag",
+                    "# TYPE nubemex_emails_dispatched_total counter",
+                ]
+                for tag, v in MAILS_SENT.items():
+                    lines.append(f'nubemex_emails_dispatched_total{{tag="{tag}"}} {v}')
+                raw = ("\n".join(lines) + "\n").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if parsed.path == "/inbox":
+                email = ""
+                for part in parsed.query.split("&"):
+                    if part.startswith("email="):
+                        email = unquote(part.split("=", 1)[1]).lower().strip()
+                with get_db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT sender_email, recipient_email, subject, body, tag, to_char(created_at, 'HH24:MI ? DD/MM') FROM saas_emails WHERE recipient_email = %s ORDER BY id DESC LIMIT 40", (email,))
+                        inbox = [{"sender_email": r[0], "recipient_email": r[1], "subject": r[2], "body": r[3], "tag": r[4], "created_at": r[5]} for r in cur.fetchall()]
+                        cur.execute("SELECT sender_email, recipient_email, subject, body, tag, to_char(created_at, 'HH24:MI ? DD/MM') FROM saas_emails WHERE sender_email = %s ORDER BY id DESC LIMIT 40", (email,))
+                        sent = [{"sender_email": r[0], "recipient_email": r[1], "subject": r[2], "body": r[3], "tag": r[4], "created_at": r[5]} for r in cur.fetchall()]
+                        cur.execute("SELECT full_name, email, company, plan FROM saas_accounts ORDER BY created_at DESC LIMIT 20")
+                        directory = [{"full_name": r[0], "email": r[1], "company": r[2], "plan": r[3]} for r in cur.fetchall()]
+                self._send_json(200, {"inbox": inbox, "sent": sent, "directory": directory})
+                self._record("/inbox", 200, time.time() - t0)
+                return
+            self._send_json(404, {"error": "Not found"})
+            self._record(parsed.path, 404, time.time() - t0)
+
+        def do_POST(self):
+            t0 = time.time()
+            path = urlparse(self.path).path
+            if path != "/send":
+                self._send_json(404, {"error": "Not found"})
+                self._record(path, 404, time.time() - t0)
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            sender = (body.get("sender") or "").lower().strip()
+            recipient = (body.get("recipient") or "").lower().strip()
+            subject = (body.get("subject") or "").strip()
+            msg_body = (body.get("body") or "").strip()
+            tag = (body.get("tag") or "enviado").strip()
+            if not recipient or "@" not in recipient or not subject or not msg_body:
+                self._send_json(400, {"error": "Completa destinatario valido, asunto y mensaje."})
+                self._record(path, 400, time.time() - t0)
+                return
+            with get_db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("INSERT INTO saas_emails (sender_email, recipient_email, subject, body, tag) VALUES (%s, %s, %s, %s, %s)", (sender, recipient, subject, msg_body, tag))
+                conn.commit()
+            try:
+                get_redis().lpush("mail_events", json.dumps({"from": sender, "to": recipient, "subject": subject}))
+            except Exception:
+                pass
+            MAILS_SENT[tag] = MAILS_SENT.get(tag, 0) + 1
+            logger.info(f"Correo guardado de={sender} para={recipient} tag={tag}")
+            self._send_json(200, {"ok": True})
+            self._record(path, 200, time.time() - t0)
+
+        def log_message(self, format, *args):
+            return
+
+    if __name__ == "__main__":
+        init_db()
+        logger.info(f"{SERVICE_NAME} escuchando en puerto {PORT}")
+        ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+  requirements.txt: |
+    psycopg[binary]==3.2.3
+    redis==5.2.0
+    opentelemetry-api==1.27.0
+    opentelemetry-sdk==1.27.0
+    opentelemetry-exporter-otlp-proto-http==1.27.0
+  telemetry.py: |
+    import json
+    import logging
+    import os
+    import sys
+    import time
+    from urllib.request import Request, urlopen
+
+    try:
+        from opentelemetry import trace
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        OTEL_AVAILABLE = True
+    except Exception:
+        OTEL_AVAILABLE = False
+
+
+    class JsonTraceFormatter(logging.Formatter):
+        def __init__(self, service_name: str):
+            super().__init__()
+            self.service_name = service_name
+
+        def format(self, record: logging.LogRecord) -> str:
+            trace_id = getattr(record, "trace_id", None)
+            if not trace_id and OTEL_AVAILABLE:
+                span = trace.get_current_span()
+                ctx = span.get_span_context() if span else None
+                if ctx and ctx.is_valid:
+                    trace_id = format(ctx.trace_id, "032x")
+            payload = {
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(record.created)),
+                "level": record.levelname,
+                "service": self.service_name,
+                "message": record.getMessage(),
+                "trace_id": trace_id or "no-trace",
+            }
+            return json.dumps(payload, ensure_ascii=False)
+
+
+    def setup_logger(service_name: str) -> logging.Logger:
+        logger = logging.getLogger(service_name)
+        logger.setLevel(logging.INFO)
+        logger.handlers.clear()
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(JsonTraceFormatter(service_name))
+        logger.addHandler(handler)
+        logger.propagate = False
+
+        endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
+        if endpoint and OTEL_AVAILABLE:
+            try:
+                resource = Resource.create({"service.name": service_name})
+                provider = TracerProvider(resource=resource)
+                exporter = OTLPSpanExporter(endpoint=f"{endpoint.rstrip('/')}/v1/traces")
+                provider.add_span_processor(BatchSpanProcessor(exporter))
+                trace.set_tracer_provider(provider)
+            except Exception:
+                pass
+        return logger
+
+
+    def get_tracer(service_name: str):
+        if OTEL_AVAILABLE:
+            return trace.get_tracer(service_name)
+        return None
+
+
+    def http_json(method: str, url: str, payload: dict | None = None, headers: dict | None = None, timeout: int = 180):
+        hdrs = {"Content-Type": "application/json"}
+        if headers:
+            hdrs.update(headers)
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = Request(url, data=data, headers=hdrs, method=method)
+        with urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw) if raw else {}
+kind: ConfigMap
+metadata:
+  annotations:
+    kubectl.kubernetes.io/last-applied-configuration: |
+      {"apiVersion":"v1","data":{"ai_app.py":"from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\nimport json, os, time, urllib.request\nfrom urllib.parse import urlparse\nfrom telemetry import setup_logger, get_tracer\n\nSERVICE_NAME = \"ai-gateway-service\"\nPORT = int(os.environ.get(\"PORT\", \"8002\"))\nOLLAMA_URL = os.environ.get(\"OLLAMA_URL\", \"http://ollama.ai-apps.svc.cluster.local:11434\")\nOLLAMA_MODEL = os.environ.get(\"OLLAMA_MODEL\", \"qwen2.5:0.5b\")\n\nlogger = setup_logger(SERVICE_NAME)\ntracer = get_tracer(SERVICE_NAME)\nHTTP_COUNTS = {}\nLATENCY_SUM = 0.0\nLATENCY_CNT = 0\n\ndef call_ollama(prompt: str) -\u003e str:\npayload = json.dumps({\"model\": OLLAMA_MODEL, \"prompt\": prompt, \"stream\": False}).encode(\"utf-8\")\nreq = urllib.request.Request(\n    f\"{OLLAMA_URL}/api/generate\",\n    data=payload,\n    headers={\"Content-Type\": \"application/json\"},\n    method=\"POST\",\n)\nwith urllib.request.urlopen(req, timeout=60) as resp:\n    data = json.loads(resp.read().decode(\"utf-8\"))\n    return data.get(\"response\", \"\")\n\nclass Handler(BaseHTTPRequestHandler):\ndef _send_json(self, code: int, payload: dict):\n    raw = json.dumps(payload, default=str).encode(\"utf-8\")\n    self.send_response(code)\n    self.send_header(\"Content-Type\", \"application/json; charset=utf-8\")\n    self.send_header(\"Content-Length\", str(len(raw)))\n    self.end_headers()\n    self.wfile.write(raw)\n\ndef _record(self, path: str, code: int, elapsed: float):\n    global LATENCY_SUM, LATENCY_CNT\n    HTTP_COUNTS[(path, code)] = HTTP_COUNTS.get((path, code), 0) + 1\n    LATENCY_SUM += elapsed\n    LATENCY_CNT += 1\n\ndef do_GET(self):\n    t0 = time.time()\n    path = urlparse(self.path).path\n    if path == \"/health\":\n        self._send_json(200, {\"status\": \"ok\", \"service\": SERVICE_NAME, \"model\": OLLAMA_MODEL})\n        self._record(path, 200, time.time() - t0)\n        return\n    if path == \"/metrics\":\n        lines = [\"# HELP http_requests_total Total HTTP requests\", \"# TYPE http_requests_total counter\"]\n        for (p, c), v in HTTP_COUNTS.items():\n            lines.append(f'http_requests_total{{service=\"{SERVICE_NAME}\",path=\"{p}\",status=\"{c}\"}} {v}')\n        avg = (LATENCY_SUM / LATENCY_CNT) if LATENCY_CNT else 0.0\n        lines.append(f'http_request_duration_seconds_sum{{service=\"{SERVICE_NAME}\"}} {LATENCY_SUM:.6f}')\n        lines.append(f'http_request_duration_seconds_count{{service=\"{SERVICE_NAME}\"}} {LATENCY_CNT}')\n        lines.append(f'http_request_duration_seconds_avg{{service=\"{SERVICE_NAME}\"}} {avg:.6f}')\n        raw = (\"\\n\".join(lines) + \"\\n\").encode(\"utf-8\")\n        self.send_response(200)\n        self.send_header(\"Content-Type\", \"text/plain; version=0.0.4\")\n        self.send_header(\"Content-Length\", str(len(raw)))\n        self.end_headers()\n        self.wfile.write(raw)\n        self._record(path, 200, time.time() - t0)\n        return\n    self._send_json(404, {\"error\": \"not found\"})\n    self._record(path, 404, time.time() - t0)\n\ndef do_POST(self):\n    t0 = time.time()\n    path = urlparse(self.path).path\n    length = int(self.headers.get(\"Content-Length\", \"0\"))\n    data = json.loads(self.rfile.read(length).decode(\"utf-8\") or \"{}\")\n    prompt = data.get(\"prompt\") or data.get(\"message\") or \"\"\n    if path in (\"/generate\", \"/chat\", \"/api/ai/chat\", \"/api/ai/generate\"):\n        try:\n            reply = call_ollama(prompt)\n            self._send_json(200, {\"ok\": True, \"model\": OLLAMA_MODEL, \"response\": reply})\n            self._record(path, 200, time.time() - t0)\n        except Exception as exc:\n            logger.error(f\"ai-gateway error: {exc}\")\n            self._send_json(502, {\"error\": str(exc)})\n            self._record(path, 502, time.time() - t0)\n        return\n    self._send_json(404, {\"error\": \"not found\"})\n    self._record(path, 404, time.time() - t0)\n\nif __name__ == \"__main__\":\nThreadingHTTPServer((\"0.0.0.0\", PORT), Handler).serve_forever()\n","auth_app.py":"from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\nimport hashlib, json, os, time\nfrom urllib.parse import urlparse\nimport psycopg, redis\nfrom telemetry import setup_logger, get_tracer\n\nSERVICE_NAME = \"auth-billing-service\"\nPORT = int(os.environ.get(\"PORT\", \"8001\"))\nDB_HOST = os.environ.get(\"POSTGRES_HOST\", \"postgres.ai-apps.svc.cluster.local\")\nDB_PORT = int(os.environ.get(\"POSTGRES_PORT\", \"5432\"))\nDB_NAME = os.environ.get(\"POSTGRES_DB\", \"telegram_ai\")\nDB_USER = os.environ.get(\"POSTGRES_USER\", \"ai_admin\")\nDB_PASS = os.environ.get(\"POSTGRES_PASSWORD\", \"\")\nREDIS_HOST = os.environ.get(\"REDIS_HOST\", \"redis.ai-apps.svc.cluster.local\")\nREDIS_PORT = int(os.environ.get(\"REDIS_PORT\", \"6379\"))\n\nlogger = setup_logger(SERVICE_NAME)\ntracer = get_tracer(SERVICE_NAME)\nHTTP_COUNTS = {}\nLATENCY_SUM = 0.0\nLATENCY_CNT = 0\n\nPLANS = {\n\"Starter\": {\"credits\": 10, \"price\": \"Gratis\"},\n\"Pro\": {\"credits\": 50, \"price\": \"$299/mes\"},\n\"Enterprise\": {\"credits\": 200, \"price\": \"$899/mes\"},\n}\n\ndef get_db():\nreturn psycopg.connect(host=DB_HOST, port=DB_PORT, dbname=DB_NAME, user=DB_USER, password=DB_PASS)\n\ndef get_redis():\nreturn redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)\n\ndef init_db():\nwith get_db() as conn:\n    with conn.cursor() as cur:\n        cur.execute(\"\"\"\n            CREATE TABLE IF NOT EXISTS saas_users (\n                id SERIAL PRIMARY KEY,\n                email TEXT UNIQUE NOT NULL,\n                password_hash TEXT NOT NULL,\n                plan TEXT NOT NULL DEFAULT 'Starter',\n                credits INT NOT NULL DEFAULT 10,\n                created_at TIMESTAMP DEFAULT NOW()\n            );\n        \"\"\")\n    conn.commit()\n\ndef hash_pw(pw: str) -\u003e str:\nreturn hashlib.sha256(pw.encode(\"utf-8\")).hexdigest()\n\nclass Handler(BaseHTTPRequestHandler):\ndef _send_json(self, code: int, payload: dict):\n    raw = json.dumps(payload, default=str).encode(\"utf-8\")\n    self.send_response(code)\n    self.send_header(\"Content-Type\", \"application/json; charset=utf-8\")\n    self.send_header(\"Content-Length\", str(len(raw)))\n    self.end_headers()\n    self.wfile.write(raw)\n\ndef _record(self, path: str, code: int, elapsed: float):\n    global LATENCY_SUM, LATENCY_CNT\n    HTTP_COUNTS[(path, code)] = HTTP_COUNTS.get((path, code), 0) + 1\n    LATENCY_SUM += elapsed\n    LATENCY_CNT += 1\n\ndef do_GET(self):\n    t0 = time.time()\n    path = urlparse(self.path).path\n    if path == \"/health\":\n        self._send_json(200, {\"status\": \"ok\", \"service\": SERVICE_NAME})\n        self._record(path, 200, time.time() - t0)\n        return\n    if path == \"/metrics\":\n        lines = [\"# HELP http_requests_total Total HTTP requests\", \"# TYPE http_requests_total counter\"]\n        for (p, c), v in HTTP_COUNTS.items():\n            lines.append(f'http_requests_total{{service=\"{SERVICE_NAME}\",path=\"{p}\",status=\"{c}\"}} {v}')\n        avg = (LATENCY_SUM / LATENCY_CNT) if LATENCY_CNT else 0.0\n        lines.append(f'http_request_duration_seconds_sum{{service=\"{SERVICE_NAME}\"}} {LATENCY_SUM:.6f}')\n        lines.append(f'http_request_duration_seconds_count{{service=\"{SERVICE_NAME}\"}} {LATENCY_CNT}')\n        lines.append(f'http_request_duration_seconds_avg{{service=\"{SERVICE_NAME}\"}} {avg:.6f}')\n        raw = (\"\\n\".join(lines) + \"\\n\").encode(\"utf-8\")\n        self.send_response(200)\n        self.send_header(\"Content-Type\", \"text/plain; version=0.0.4\")\n        self.send_header(\"Content-Length\", str(len(raw)))\n        self.end_headers()\n        self.wfile.write(raw)\n        self._record(path, 200, time.time() - t0)\n        return\n    self._send_json(404, {\"error\": \"not found\"})\n    self._record(path, 404, time.time() - t0)\n\ndef do_POST(self):\n    t0 = time.time()\n    path = urlparse(self.path).path\n    length = int(self.headers.get(\"Content-Length\", \"0\"))\n    data = json.loads(self.rfile.read(length).decode(\"utf-8\") or \"{}\")\n    email = (data.get(\"email\") or \"\").strip().lower()\n    pw = data.get(\"password\") or \"\"\n    try:\n        if path == \"/register\":\n            if not email or not pw:\n                self._send_json(400, {\"error\": \"email and password required\"})\n                self._record(path, 400, time.time() - t0)\n                return\n            with get_db() as conn:\n                with conn.cursor() as cur:\n                    cur.execute(\n                        \"INSERT INTO saas_users (email, password_hash, plan, credits) VALUES (%s, %s, 'Starter', 10) RETURNING id, email, plan, credits\",\n                        (email, hash_pw(pw)),\n                    )\n                    row = cur.fetchone()\n                conn.commit()\n            self._send_json(200, {\"ok\": True, \"user\": {\"id\": row[0], \"email\": row[1], \"plan\": row[2], \"credits\": row[3]}})\n            self._record(path, 200, time.time() - t0)\n            return\n        if path == \"/login\":\n            with get_db() as conn:\n                with conn.cursor() as cur:\n                    cur.execute(\"SELECT id, email, password_hash, plan, credits FROM saas_users WHERE email = %s\", (email,))\n                    row = cur.fetchone()\n            if not row or row[2] != hash_pw(pw):\n                self._send_json(401, {\"error\": \"invalid credentials\"})\n                self._record(path, 401, time.time() - t0)\n                return\n            self._send_json(200, {\"ok\": True, \"user\": {\"id\": row[0], \"email\": row[1], \"plan\": row[3], \"credits\": row[4]}})\n            self._record(path, 200, time.time() - t0)\n            return\n        if path == \"/plan\":\n            plan = data.get(\"plan\") or \"Starter\"\n            info = PLANS.get(plan, PLANS[\"Starter\"])\n            with get_db() as conn:\n                with conn.cursor() as cur:\n                    cur.execute(\n                        \"UPDATE saas_users SET plan = %s, credits = %s WHERE email = %s RETURNING email, plan, credits\",\n                        (plan, info[\"credits\"], email),\n                    )\n                    row = cur.fetchone()\n                conn.commit()\n            if not row:\n                self._send_json(404, {\"error\": \"user not found\"})\n                self._record(path, 404, time.time() - t0)\n                return\n            self._send_json(200, {\"ok\": True, \"user\": {\"email\": row[0], \"plan\": row[1], \"credits\": row[2]}})\n            self._record(path, 200, time.time() - t0)\n            return\n    except Exception as exc:\n        logger.error(f\"auth-billing error: {exc}\")\n        self._send_json(500, {\"error\": str(exc)})\n        self._record(path, 500, time.time() - t0)\n        return\n    self._send_json(404, {\"error\": \"not found\"})\n    self._record(path, 404, time.time() - t0)\n\nif __name__ == \"__main__\":\nfor _ in range(15):\n    try:\n        init_db()\n        break\n    except Exception:\n        time.sleep(2)\nThreadingHTTPServer((\"0.0.0.0\", PORT), Handler).serve_forever()\n","frontend_app.py":"from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\nimport json, os, time\nfrom urllib.parse import urlparse\nfrom telemetry import setup_logger, http_json\n\nSERVICE_NAME = \"frontend-service\"\nPORT = int(os.environ.get(\"PORT\", \"8080\"))\nAUTH_URL = os.environ.get(\"AUTH_SERVICE_URL\", \"http://auth-billing-service:8001\")\nAI_URL = os.environ.get(\"AI_SERVICE_URL\", \"http://ai-gateway-service:8002\")\nMAIL_URL = os.environ.get(\"MAIL_SERVICE_URL\", \"http://mail-service:8003\")\nOLLAMA_MODEL = os.environ.get(\"OLLAMA_MODEL\", \"qwen2.5:0.5b\")\n\nlogger = setup_logger(SERVICE_NAME)\nHTTP_COUNTS = {}\nLATENCY_SUM = 0.0\nLATENCY_CNT = 0\n\nHTML_PAGE = \"\"\"\u003c!doctype html\u003e\n\u003chtml lang=\"es\"\u003e\n\u003chead\u003e\n\u003cmeta charset=\"utf-8\"/\u003e\n\u003cmeta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/\u003e\n\u003ctitle\u003eNubeMex AI Studio\u003c/title\u003e\n\u003cstyle\u003e\n  *{box-sizing:border-box}body{margin:0;font-family:'Segoe UI',system-ui,sans-serif;background:#0b0f19;color:#ececec}.hidden{display:none!important}button{cursor:pointer;font-family:inherit}\n  .auth-bg{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;background:radial-gradient(circle at 20% 20%,#1e1b4b 0%,#090d16 60%)}\n  .auth-card{width:100%;max-width:440px;background:#111827;border:1px solid #263147;border-radius:18px;padding:28px}\n  .brand-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px}.brand-head h1{margin:0;font-size:20px;font-weight:800;color:#fff}.brand-pill{background:#10a37f;color:#fff;font-size:11px;font-weight:700;padding:3px 10px;border-radius:999px}\n  .auth-tabs{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:#090d16;padding:4px;border-radius:11px;margin-bottom:18px}.auth-tab{text-align:center;padding:9px;border-radius:8px;font-size:13px;font-weight:700;color:#9ca3af;cursor:pointer}.auth-tab.active{background:#1f2937;color:#fff}\n  .field-lbl{display:block;font-size:12px;color:#9ca3af;font-weight:600;margin-bottom:4px}.auth-inp{width:100%;padding:11px 13px;border-radius:10px;border:1px solid #374151;background:#090d16;color:#f9fafb;font-size:13.5px;margin-bottom:12px}\n  .plan-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:4px 0 16px}.plan-opt{border:1px solid #374151;border-radius:10px;padding:10px 6px;text-align:center;background:#090d16;cursor:pointer}.plan-opt.active{border-color:#10a37f;background:rgba(16,163,127,0.14)}.plan-opt strong{display:block;font-size:13px;color:#fff}.plan-opt small{font-size:11px;color:#9ca3af}\n  .btn-primary{width:100%;padding:11px;border:none;border-radius:10px;background:#10a37f;color:#fff;font-weight:700;font-size:14px}\n  .hub-bg{min-height:100vh;padding:32px 20px;background:radial-gradient(circle at 80% 10%,#172554 0%,#090d16 55%)}.hub-container{max-width:960px;margin:0 auto}\n  .hub-top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;background:#111827;border:1px solid #263147;border-radius:14px;padding:14px 20px;margin-bottom:24px}\n  .hub-cards{display:grid;grid-template-columns:1fr 1fr;gap:20px}@media(max-width:760px){.hub-cards{grid-template-columns:1fr}}\n  .hub-tile{background:#111827;border:1px solid #263147;border-radius:18px;padding:28px;cursor:pointer}.hub-tile:hover{border-color:#38bdf8}.hub-tile h2{margin:10px 0 8px;font-size:20px}.hub-tile p{margin:0 0 18px;color:#9ca3af;font-size:14px;line-height:1.5}\n  .plan-bar{margin-top:22px;background:#111827;border:1px solid #263147;border-radius:14px;padding:16px 20px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}\n  .mini-btn{padding:8px 13px;border-radius:9px;border:1px solid #374151;background:#1f2937;color:#f3f4f6;font-size:12.5px;font-weight:600}.mini-btn.green{background:#10a37f;border-color:#10a37f;color:#fff}\n  .gpt-layout{display:flex;height:100vh;width:100vw;overflow:hidden;background:#212121;color:#ececec}.gpt-sidebar{width:265px;background:#171717;display:flex;flex-direction:column;padding:12px;border-right:1px solid #2a2a2a;flex-shrink:0}\n  .gpt-new-btn{display:flex;align-items:center;justify-content:space-between;width:100%;padding:10px 12px;border-radius:10px;border:1px solid #333;background:transparent;color:#ececec;font-size:13.5px;font-weight:600;margin-bottom:14px}\n  .gpt-history{flex:1;overflow-y:auto}.gpt-chat-item{padding:9px 11px;border-radius:8px;font-size:13px;color:#d1d5db;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:2px}.gpt-chat-item.active,.gpt-chat-item:hover{background:#262626;color:#fff}\n  .gpt-side-foot{border-top:1px solid #2a2a2a;padding-top:10px;display:flex;flex-direction:column;gap:6px}.gpt-main{flex:1;display:flex;flex-direction:column;height:100vh;position:relative}\n  .gpt-topbar{height:54px;padding:0 20px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #2c2c2c}.gpt-tools{display:flex;gap:6px;flex-wrap:wrap}\n  .gpt-tool-chip{padding:5px 11px;border-radius:999px;font-size:12px;border:1px solid #3a3a3a;background:#2a2a2a;color:#d1d5db;cursor:pointer}.gpt-tool-chip.active{background:#10a37f;border-color:#10a37f;color:#fff;font-weight:600}\n  .gpt-scroll{flex:1;overflow-y:auto;padding:24px 16px 140px}.gpt-thread{max-width:760px;margin:0 auto}\n  .gpt-row-user{display:flex;justify-content:flex-end;margin-bottom:20px}.gpt-bubble-user{background:#2f2f2f;color:#ececec;padding:12px 16px;border-radius:18px;max-width:78%;font-size:14.5px;white-space:pre-wrap}\n  .gpt-row-ai{display:flex;gap:14px;align-items:flex-start;margin-bottom:22px}.gpt-avatar{width:30px;height:30px;border-radius:50%;background:#10a37f;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:13px;flex-shrink:0}.gpt-text-ai{flex:1;font-size:14.5px;line-height:1.65;white-space:pre-wrap}\n  .gpt-composer-wrap{position:absolute;bottom:0;left:0;right:0;background:linear-gradient(transparent,#212121 28%);padding:14px 16px 18px}.gpt-composer{max-width:760px;margin:0 auto;background:#2f2f2f;border:1px solid #424242;border-radius:24px;padding:8px 12px 8px 18px;display:flex;align-items:center;gap:10px}\n  .gpt-composer input{flex:1;background:transparent;border:none;color:#fff;font-size:14.5px;outline:none}.gpt-send-btn{width:34px;height:34px;border-radius:50%;border:none;background:#fff;color:#000;font-weight:900;font-size:16px}\n  .gm-layout{display:flex;flex-direction:column;height:100vh;width:100vw;background:#f6f8fc;color:#202124;overflow:hidden}.gm-header{height:64px;padding:8px 18px;display:flex;align-items:center;justify-content:space-between;background:#f6f8fc;border-bottom:1px solid #e0e4ec;gap:16px}\n  .gm-brand{display:flex;align-items:center;gap:10px}.gm-logo-box{width:34px;height:34px;border-radius:8px;background:linear-gradient(135deg,#ea4335,#fbbc05);color:#fff;font-weight:900;display:flex;align-items:center;justify-content:center;font-size:18px}\n  .gm-search{flex:1;max-width:680px;background:#eaf1fb;border-radius:24px;padding:0 16px;height:44px;display:flex;align-items:center;gap:10px}.gm-search input{flex:1;border:none;background:transparent;outline:none;font-size:14.5px;color:#202124}\n  .gm-nav-btn{padding:7px 13px;border-radius:18px;border:1px solid #dadce0;background:#fff;color:#3c4043;font-size:12.5px;font-weight:600}.gm-body{flex:1;display:flex;overflow:hidden}.gm-sidebar{width:240px;padding:12px;display:flex;flex-direction:column}\n  .gm-compose-btn{background:#c2e7ff;color:#001d35;border:none;border-radius:16px;padding:14px 20px;font-size:14px;font-weight:600;margin-bottom:14px;width:fit-content}.gm-folder{display:flex;justify-content:space-between;padding:9px 16px;border-radius:0 20px 20px 0;font-size:13.5px;cursor:pointer}.gm-folder.active{background:#d3e3fd;font-weight:700}\n  .gm-main-pane{flex:1;background:#fff;border-radius:16px;margin:0 16px 16px 0;border:1px solid #e0e4ec;display:flex;flex-direction:column;overflow:hidden}.gm-list{flex:1;overflow-y:auto}.gm-row{display:grid;grid-template-columns:210px 1fr 110px;align-items:center;gap:12px;padding:11px 18px;border-bottom:1px solid #f1f3f4;cursor:pointer;font-size:13.5px}.gm-row:hover{background:#f8fafd}\n  .gm-compose-modal{position:fixed;bottom:0;right:28px;width:450px;max-width:calc(100vw - 32px);background:#fff;border-radius:12px 12px 0 0;box-shadow:0 8px 30px rgba(0,0,0,0.28);border:1px solid #dadce0;z-index:50;display:flex;flex-direction:column}\n  .gm-modal-head{background:#f2f6fc;padding:10px 16px;border-radius:12px 12px 0 0;display:flex;justify-content:space-between;font-weight:700;color:#041e49}.gm-modal-inp,.gm-modal-txt{border:none;border-bottom:1px solid #f1f3f4;padding:10px 16px;font-size:13.5px;outline:none;color:#202124;font-family:inherit}.gm-modal-txt{height:180px;resize:none}\n  .gm-send-btn{background:#0b57d0;color:#fff;border:none;border-radius:18px;padding:9px 22px;font-weight:600;margin:10px 16px;width:fit-content}.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#323232;color:#fff;padding:10px 18px;border-radius:8px;font-size:13px;z-index:99}\n\u003c/style\u003e\n\u003c/head\u003e\n\u003cbody\u003e\n\u003cdiv id=\"toast\" class=\"toast hidden\"\u003e\u003c/div\u003e\n\u003cdiv id=\"view-auth\" class=\"auth-bg\"\u003e\u003cdiv class=\"auth-card\"\u003e\u003cdiv class=\"brand-head\"\u003e\u003ch1\u003eNubeMex AI Studio\u003c/h1\u003e\u003cspan class=\"brand-pill\"\u003e4 Microservicios\u003c/span\u003e\u003c/div\u003e\u003cdiv class=\"auth-tabs\"\u003e\u003cdiv class=\"auth-tab active\" id=\"tabLogin\" onclick=\"switchAuth('login')\"\u003eIniciar Sesion\u003c/div\u003e\u003cdiv class=\"auth-tab\" id=\"tabReg\" onclick=\"switchAuth('register')\"\u003eCrear Cuenta\u003c/div\u003e\u003c/div\u003e\u003cdiv id=\"formLogin\"\u003e\u003clabel class=\"field-lbl\"\u003eCorreo\u003c/label\u003e\u003cinput id=\"loginEmail\" class=\"auth-inp\" type=\"email\"/\u003e\u003clabel class=\"field-lbl\"\u003eContrasena\u003c/label\u003e\u003cinput id=\"loginPass\" class=\"auth-inp\" type=\"password\"/\u003e\u003cbutton class=\"btn-primary\" onclick=\"doLogin()\"\u003eContinuar\u003c/button\u003e\u003c/div\u003e\u003cdiv id=\"formRegister\" class=\"hidden\"\u003e\u003clabel class=\"field-lbl\"\u003eNombre\u003c/label\u003e\u003cinput id=\"regName\" class=\"auth-inp\" type=\"text\"/\u003e\u003clabel class=\"field-lbl\"\u003eCorreo\u003c/label\u003e\u003cinput id=\"regEmail\" class=\"auth-inp\" type=\"email\"/\u003e\u003clabel class=\"field-lbl\"\u003eEmpresa\u003c/label\u003e\u003cinput id=\"regCompany\" class=\"auth-inp\" type=\"text\"/\u003e\u003clabel class=\"field-lbl\"\u003eContrasena\u003c/label\u003e\u003cinput id=\"regPass\" class=\"auth-inp\" type=\"password\"/\u003e\u003clabel class=\"field-lbl\"\u003ePlan\u003c/label\u003e\u003cdiv class=\"plan-grid\"\u003e\u003cdiv class=\"plan-opt active\" data-plan=\"Starter\" onclick=\"selectPlan(this)\"\u003e\u003cstrong\u003eStarter\u003c/strong\u003e\u003csmall\u003e5 cred\u003c/small\u003e\u003c/div\u003e\u003cdiv class=\"plan-opt\" data-plan=\"Pro\" onclick=\"selectPlan(this)\"\u003e\u003cstrong\u003ePro\u003c/strong\u003e\u003csmall\u003e15 cred\u003c/small\u003e\u003c/div\u003e\u003cdiv class=\"plan-opt\" data-plan=\"Enterprise\" onclick=\"selectPlan(this)\"\u003e\u003cstrong\u003eEnterprise\u003c/strong\u003e\u003csmall\u003e50 cred\u003c/small\u003e\u003c/div\u003e\u003c/div\u003e\u003cbutton class=\"btn-primary\" onclick=\"doRegister()\"\u003eCrear Cuenta\u003c/button\u003e\u003c/div\u003e\u003c/div\u003e\u003c/div\u003e\n\u003cdiv id=\"view-hub\" class=\"hub-bg hidden\"\u003e\u003cdiv class=\"hub-container\"\u003e\u003cdiv class=\"hub-top\"\u003e\u003cdiv\u003e\u003cstrong id=\"hubWelcome\"\u003eHola\u003c/strong\u003e\u003cdiv style=\"font-size:12.5px;color:#9ca3af;\" id=\"hubSub\"\u003e-\u003c/div\u003e\u003c/div\u003e\u003cdiv style=\"display:flex;gap:8px;align-items:center;\"\u003e\u003cspan style=\"background:#1f2937;padding:6px 12px;border-radius:999px;font-size:12px;\"\u003ePlan: \u003cstrong id=\"hubPlan\"\u003e-\u003c/strong\u003e\u003c/span\u003e\u003cspan style=\"background:#1f2937;padding:6px 12px;border-radius:999px;font-size:12px;\"\u003eCreditos: \u003cstrong id=\"hubCredits\"\u003e0\u003c/strong\u003e\u003c/span\u003e\u003cbutton class=\"mini-btn\" onclick=\"logout()\"\u003eSalir\u003c/button\u003e\u003c/div\u003e\u003c/div\u003e\u003cdiv class=\"hub-cards\"\u003e\u003cdiv class=\"hub-tile\" onclick=\"openGPT()\"\u003e\u003ch2\u003eNubeMex GPT (Ollama)\u003c/h2\u003e\u003cp\u003eChat estilo ChatGPT con validacion por plan y guardado por correo.\u003c/p\u003e\u003cbutton class=\"btn-primary\" style=\"width:auto;\"\u003eAbrir Chat IA\u003c/button\u003e\u003c/div\u003e\u003cdiv class=\"hub-tile\" onclick=\"openGmail()\"\u003e\u003ch2\u003eNubeMex Mail (Interno)\u003c/h2\u003e\u003cp\u003eBuzon estilo Gmail con recibidos, enviados y redaccion.\u003c/p\u003e\u003cbutton class=\"mini-btn\"\u003eAbrir Correo\u003c/button\u003e\u003c/div\u003e\u003c/div\u003e\u003cdiv class=\"plan-bar\"\u003e\u003cspan style=\"font-size:13px;color:#9ca3af;\"\u003eCambiar plan:\u003c/span\u003e\u003cdiv style=\"display:flex;gap:8px;\"\u003e\u003cbutton class=\"mini-btn\" onclick=\"upgradePlan('Starter')\"\u003eStarter (5)\u003c/button\u003e\u003cbutton class=\"mini-btn\" onclick=\"upgradePlan('Pro')\"\u003ePro (15)\u003c/button\u003e\u003cbutton class=\"mini-btn green\" onclick=\"upgradePlan('Enterprise')\"\u003eEnterprise (50)\u003c/button\u003e\u003c/div\u003e\u003c/div\u003e\u003c/div\u003e\u003c/div\u003e\n\u003cdiv id=\"view-gpt\" class=\"gpt-layout hidden\"\u003e\u003caside class=\"gpt-sidebar\"\u003e\u003cbutton class=\"gpt-new-btn\" onclick=\"newGPTSession()\"\u003e\u003cspan\u003e+ Nuevo chat\u003c/span\u003e\u003c/button\u003e\u003cdiv class=\"gpt-history\" id=\"gptSessionList\"\u003e\u003c/div\u003e\u003cdiv class=\"gpt-side-foot\"\u003e\u003cbutton class=\"gpt-new-btn\" style=\"margin:0;\" onclick=\"openGmail()\"\u003eIr a NubeMex Mail\u003c/button\u003e\u003cbutton class=\"gpt-new-btn\" style=\"margin:0;\" onclick=\"showView('hub')\"\u003eInicio\u003c/button\u003e\u003c/div\u003e\u003c/aside\u003e\u003cmain class=\"gpt-main\"\u003e\u003cdiv class=\"gpt-topbar\"\u003e\u003cdiv\u003eNubeMex GPT (\u003cstrong id=\"gptTopCredits\"\u003e0\u003c/strong\u003e cred)\u003c/div\u003e\u003cdiv class=\"gpt-tools\"\u003e\u003cdiv class=\"gpt-tool-chip active\" data-tool=\"chat\" onclick=\"setGPTTool(this)\"\u003eChat\u003c/div\u003e\u003cdiv class=\"gpt-tool-chip\" data-tool=\"email_gen\" onclick=\"setGPTTool(this)\"\u003eRedactor Correo\u003c/div\u003e\u003cdiv class=\"gpt-tool-chip\" data-tool=\"exec_summary\" onclick=\"setGPTTool(this)\"\u003eResumen BI\u003c/div\u003e\u003cbutton class=\"mini-btn\" onclick=\"showView('hub')\"\u003eInicio\u003c/button\u003e\u003c/div\u003e\u003c/div\u003e\u003cdiv class=\"gpt-scroll\" id=\"gptScrollArea\"\u003e\u003cdiv class=\"gpt-thread\" id=\"gptThread\"\u003e\u003c/div\u003e\u003c/div\u003e\u003cdiv class=\"gpt-composer-wrap\"\u003e\u003cform class=\"gpt-composer\" onsubmit=\"sendGPTMessage(event)\"\u003e\u003cinput id=\"gptInput\" type=\"text\" placeholder=\"Escribe un mensaje...\" required/\u003e\u003cbutton type=\"submit\" class=\"gpt-send-btn\"\u003e\u0026uarr;\u003c/button\u003e\u003c/form\u003e\u003c/div\u003e\u003c/main\u003e\u003c/div\u003e\n\u003cdiv id=\"view-gmail\" class=\"gm-layout hidden\"\u003e\u003cheader class=\"gm-header\"\u003e\u003cdiv class=\"gm-brand\"\u003e\u003cdiv class=\"gm-logo-box\"\u003eM\u003c/div\u003e\u003cstrong\u003eNubeMex Mail\u003c/strong\u003e\u003c/div\u003e\u003cdiv class=\"gm-search\"\u003e\u003cinput id=\"gmSearchInput\" type=\"text\" placeholder=\"Buscar correo...\" oninput=\"renderGmailList()\"/\u003e\u003c/div\u003e\u003cdiv style=\"display:flex;gap:8px;\"\u003e\u003cbutton class=\"gm-nav-btn\" onclick=\"openGPT()\"\u003eChat IA\u003c/button\u003e\u003cbutton class=\"gm-nav-btn\" onclick=\"showView('hub')\"\u003eInicio\u003c/button\u003e\u003c/div\u003e\u003c/header\u003e\u003cdiv class=\"gm-body\"\u003e\u003caside class=\"gm-sidebar\"\u003e\u003cbutton class=\"gm-compose-btn\" onclick=\"openComposeModal()\"\u003eRedactar\u003c/button\u003e\u003cdiv class=\"gm-folder active\" id=\"fld-inbox\" onclick=\"setGmailFolder('inbox')\"\u003e\u003cspan\u003eRecibidos\u003c/span\u003e\u003cspan id=\"cnt-inbox\"\u003e0\u003c/span\u003e\u003c/div\u003e\u003cdiv class=\"gm-folder\" id=\"fld-sent\" onclick=\"setGmailFolder('sent')\"\u003e\u003cspan\u003eEnviados\u003c/span\u003e\u003cspan id=\"cnt-sent\"\u003e0\u003c/span\u003e\u003c/div\u003e\u003c/aside\u003e\u003csection class=\"gm-main-pane\"\u003e\u003cdiv class=\"gm-list\" id=\"gmListView\"\u003e\u003c/div\u003e\u003c/section\u003e\u003c/div\u003e\u003cdiv id=\"gmComposeModal\" class=\"gm-compose-modal hidden\"\u003e\u003cdiv class=\"gm-modal-head\"\u003e\u003cspan\u003eMensaje nuevo\u003c/span\u003e\u003cspan style=\"cursor:pointer;\" onclick=\"closeComposeModal()\"\u003e\u0026times;\u003c/span\u003e\u003c/div\u003e\u003cinput id=\"gmTo\" class=\"gm-modal-inp\" type=\"email\" placeholder=\"Para\"/\u003e\u003cinput id=\"gmSubj\" class=\"gm-modal-inp\" type=\"text\" placeholder=\"Asunto\"/\u003e\u003ctextarea id=\"gmBody\" class=\"gm-modal-txt\" placeholder=\"Mensaje...\"\u003e\u003c/textarea\u003e\u003cbutton class=\"gm-send-btn\" onclick=\"sendGmail()\"\u003eEnviar\u003c/button\u003e\u003c/div\u003e\u003c/div\u003e\n\u003cscript\u003e\nlet currentUser=null,regPlan='Starter',activeTool='chat',currentSessionId='ses_'+Date.now(),currentSessionTitle='Nuevo chat',allMessages=[],gmailData={inbox:[],sent:[]},gmailFolder='inbox';\nconst esc=s=\u003eString(s??'').replace(/[\u0026\u003c\u003e\"']/g,c=\u003e({'\u0026':'\u0026amp;','\u003c':'\u0026lt;','\u003e':'\u0026gt;','\"':'\u0026quot;',\"'\":'\u0026#39;'}[c]));\nfunction showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.remove('hidden');setTimeout(()=\u003et.classList.add('hidden'),4000)}\nfunction showView(v){['auth','hub','gpt','gmail'].forEach(id=\u003edocument.getElementById('view-'+id).classList.add('hidden'));document.getElementById('view-'+v).classList.remove('hidden')}\nfunction syncUserHeaders(){if(!currentUser)return;document.getElementById('hubWelcome').textContent='Hola, '+currentUser.full_name;document.getElementById('hubSub').textContent=currentUser.email+' ? '+currentUser.company;document.getElementById('hubPlan').textContent=currentUser.plan;document.getElementById('hubCredits').textContent=currentUser.credits;document.getElementById('gptTopCredits').textContent=currentUser.credits}\nfunction switchAuth(m){document.getElementById('tabLogin').classList.toggle('active',m==='login');document.getElementById('tabReg').classList.toggle('active',m==='register');document.getElementById('formLogin').classList.toggle('hidden',m!=='login');document.getElementById('formRegister').classList.toggle('hidden',m!=='register')}\nfunction selectPlan(el){document.querySelectorAll('.plan-opt').forEach(x=\u003ex.classList.remove('active'));el.classList.add('active');regPlan=el.dataset.plan}\nasync function doRegister(){const r=await fetch('/api/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({full_name:document.getElementById('regName').value.trim(),email:document.getElementById('regEmail').value.trim(),company:document.getElementById('regCompany').value.trim(),password:document.getElementById('regPass').value,plan:regPlan})});const o=await r.json();if(!r.ok){showToast(o.error);return}currentUser=o.user;syncUserHeaders();showView('hub')}\nasync function doLogin(){const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:document.getElementById('loginEmail').value.trim(),password:document.getElementById('loginPass').value})});const o=await r.json();if(!r.ok){showToast(o.error);return}currentUser=o.user;syncUserHeaders();showView('hub')}\nfunction logout(){currentUser=null;showView('auth')}\nasync function upgradePlan(p){const r=await fetch('/api/plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:currentUser.email,plan:p})});const o=await r.json();if(r.ok){currentUser=o.user;syncUserHeaders();showToast('Plan: '+p)}}\nasync function openGPT(){showView('gpt');await fetchGPTData(true)}\nfunction newGPTSession(){currentSessionId='ses_'+Date.now();currentSessionTitle='Nuevo chat';renderGPTSidebar();renderGPTThread()}\nfunction selectGPTSession(s,t){currentSessionId=s;currentSessionTitle=t;renderGPTSidebar();renderGPTThread()}\nfunction setGPTTool(el){document.querySelectorAll('.gpt-tool-chip').forEach(x=\u003ex.classList.remove('active'));el.classList.add('active');activeTool=el.dataset.tool}\nasync function fetchGPTData(pick=false){const r=await fetch('/api/ai/history?email='+encodeURIComponent(currentUser.email));const o=await r.json();if(o.user){currentUser=o.user;syncUserHeaders()}allMessages=o.messages||[];if(pick\u0026\u0026allMessages.length){const l=allMessages[allMessages.length-1];currentSessionId=l.session_id;currentSessionTitle=l.session_title}renderGPTSidebar();renderGPTThread()}\nfunction renderGPTSidebar(){const map=new Map();allMessages.forEach(m=\u003e{if(!map.has(m.session_id))map.set(m.session_id,m.session_title)});if(!map.has(currentSessionId))map.set(currentSessionId,currentSessionTitle);document.getElementById('gptSessionList').innerHTML=Array.from(map.entries()).reverse().map(([s,t])=\u003e`\u003cdiv class=\"gpt-chat-item ${s===currentSessionId?'active':''}\" onclick=\"selectGPTSession('${esc(s)}','${esc(t)}')\"\u003e${esc(t)}\u003c/div\u003e`).join('')}\nfunction renderGPTThread(){const msgs=allMessages.filter(m=\u003em.session_id===currentSessionId);document.getElementById('gptThread').innerHTML=msgs.map(m=\u003em.role==='user'?`\u003cdiv class=\"gpt-row-user\"\u003e\u003cdiv class=\"gpt-bubble-user\"\u003e${esc(m.content)}\u003c/div\u003e\u003c/div\u003e`:`\u003cdiv class=\"gpt-row-ai\"\u003e\u003cdiv class=\"gpt-avatar\"\u003eAI\u003c/div\u003e\u003cdiv class=\"gpt-text-ai\"\u003e${esc(m.content)}\u003c/div\u003e\u003c/div\u003e`).join('')||'\u003cdiv style=\"text-align:center;color:#9ca3af;margin-top:15vh;\"\u003eEnvia un mensaje para iniciar.\u003c/div\u003e';document.getElementById('gptScrollArea').scrollTop=1e9}\nasync function sendGPTMessage(e){e.preventDefault();const inp=document.getElementById('gptInput');const prompt=inp.value.trim();if(!prompt)return;if(currentSessionTitle==='Nuevo chat')currentSessionTitle=prompt.slice(0,32);inp.value='';allMessages.push({session_id:currentSessionId,session_title:currentSessionTitle,tool:activeTool,role:'user',content:prompt});renderGPTSidebar();renderGPTThread();const r=await fetch('/api/ai/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:currentUser.email,session_id:currentSessionId,session_title:currentSessionTitle,tool:activeTool,prompt})});const o=await r.json();if(!r.ok){allMessages.pop();renderGPTThread();showToast(o.error);return}currentUser=o.user;syncUserHeaders();await fetchGPTData(false)}\nasync function openGmail(){showView('gmail');await loadGmailData()}\nasync function loadGmailData(){const r=await fetch('/api/mail/inbox?email='+encodeURIComponent(currentUser.email));gmailData=await r.json();document.getElementById('cnt-inbox').textContent=gmailData.inbox.length;document.getElementById('cnt-sent').textContent=gmailData.sent.length;renderGmailList()}\nfunction setGmailFolder(f){gmailFolder=f;document.getElementById('fld-inbox').classList.toggle('active',f==='inbox');document.getElementById('fld-sent').classList.toggle('active',f==='sent');renderGmailList()}\nfunction renderGmailList(){const q=(document.getElementById('gmSearchInput').value||'').toLowerCase();const list=(gmailFolder==='sent'?gmailData.sent:gmailData.inbox).filter(m=\u003e(m.subject||'').toLowerCase().includes(q)||(m.body||'').toLowerCase().includes(q)||(m.sender_email||'').toLowerCase().includes(q));document.getElementById('gmListView').innerHTML=list.map(m=\u003e`\u003cdiv class=\"gm-row\"\u003e\u003cdiv\u003e\u003cstrong\u003e${esc(m.sender_email)}\u003c/strong\u003e\u003c/div\u003e\u003cdiv\u003e\u003cstrong\u003e${esc(m.subject)}\u003c/strong\u003e ? ${esc((m.body||'').slice(0,70))}\u003c/div\u003e\u003cdiv style=\"text-align:right;color:#5f6368;\"\u003e${esc(m.created_at)}\u003c/div\u003e\u003c/div\u003e`).join('')||'\u003cdiv style=\"padding:30px;color:#5f6368;\"\u003eSin correos.\u003c/div\u003e'}\nfunction openComposeModal(){document.getElementById('gmComposeModal').classList.remove('hidden')}\nfunction closeComposeModal(){document.getElementById('gmComposeModal').classList.add('hidden')}\nasync function sendGmail(){const r=await fetch('/api/mail/send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sender:currentUser.email,recipient:document.getElementById('gmTo').value.trim(),subject:document.getElementById('gmSubj').value.trim(),body:document.getElementById('gmBody').value.trim()})});const o=await r.json();if(!r.ok){showToast(o.error);return}closeComposeModal();showToast('Correo enviado');await loadGmailData()}\n\u003c/script\u003e\n\u003c/body\u003e\n\u003c/html\u003e\"\"\"\n\n\nclass Handler(BaseHTTPRequestHandler):\n    def _send_json(self, code: int, payload: dict):\n        raw = json.dumps(payload, default=str).encode(\"utf-8\")\n        self.send_response(code)\n        self.send_header(\"Content-Type\", \"application/json; charset=utf-8\")\n        self.send_header(\"Content-Length\", str(len(raw)))\n        self.end_headers()\n        self.wfile.write(raw)\n\n    def _record(self, path: str, code: int, elapsed: float):\n        global LATENCY_SUM, LATENCY_CNT\n        HTTP_COUNTS[(path, code)] = HTTP_COUNTS.get((path, code), 0) + 1\n        LATENCY_SUM += elapsed\n        LATENCY_CNT += 1\n\n    def do_GET(self):\n        t0 = time.time()\n        parsed = urlparse(self.path)\n        if parsed.path == \"/health\":\n            self._send_json(200, {\"status\": \"ok\", \"service\": SERVICE_NAME})\n            self._record(\"/health\", 200, time.time() - t0)\n            return\n        if parsed.path == \"/metrics\":\n            lines = [\"# HELP http_requests_total Total HTTP requests\", \"# TYPE http_requests_total counter\"]\n            for (p, c), v in HTTP_COUNTS.items():\n                lines.append(f'http_requests_total{{service=\"{SERVICE_NAME}\",path=\"{p}\",status=\"{c}\"}} {v}')\n            lines += [\n                \"# HELP http_request_duration_seconds_sum Total duration\",\n                \"# TYPE http_request_duration_seconds_sum counter\",\n                f'http_request_duration_seconds_sum{{service=\"{SERVICE_NAME}\"}} {LATENCY_SUM:.6f}',\n                \"# HELP http_request_duration_seconds_count Total count\",\n                \"# TYPE http_request_duration_seconds_count counter\",\n                f'http_request_duration_seconds_count{{service=\"{SERVICE_NAME}\"}} {LATENCY_CNT}',\n            ]\n            raw = (\"\\n\".join(lines) + \"\\n\").encode(\"utf-8\")\n            self.send_response(200)\n            self.send_header(\"Content-Type\", \"text/plain; version=0.0.4\")\n            self.send_header(\"Content-Length\", str(len(raw)))\n            self.end_headers()\n            self.wfile.write(raw)\n            return\n        if parsed.path == \"/api/ai/history\":\n            st, out = http_json(\"GET\", f\"{AI_URL}/history?{parsed.query}\", timeout=10)\n            self._send_json(st, out)\n            self._record(parsed.path, st, time.time() - t0)\n            return\n        if parsed.path == \"/api/mail/inbox\":\n            st, out = http_json(\"GET\", f\"{MAIL_URL}/inbox?{parsed.query}\", timeout=10)\n            self._send_json(st, out)\n            self._record(parsed.path, st, time.time() - t0)\n            return\n        raw = HTML_PAGE.encode(\"utf-8\")\n        self.send_response(200)\n        self.send_header(\"Content-Type\", \"text/html; charset=utf-8\")\n        self.send_header(\"Content-Length\", str(len(raw)))\n        self.end_headers()\n        self.wfile.write(raw)\n        self._record(\"/\", 200, time.time() - t0)\n\n    def do_POST(self):\n        t0 = time.time()\n        path = urlparse(self.path).path\n        length = int(self.headers.get(\"Content-Length\", \"0\"))\n        body = json.loads(self.rfile.read(length) or b\"{}\")\n        route_map = {\n            \"/api/register\": f\"{AUTH_URL}/register\",\n            \"/api/login\": f\"{AUTH_URL}/login\",\n            \"/api/plan\": f\"{AUTH_URL}/plan\",\n            \"/api/ai/chat\": f\"{AI_URL}/chat\",\n            \"/api/mail/send\": f\"{MAIL_URL}/send\",\n        }\n        target = route_map.get(path)\n        if not target:\n            self._send_json(404, {\"error\": \"Not found\"})\n            self._record(path, 404, time.time() - t0)\n            return\n        try:\n            st, out = http_json(\"POST\", target, body, timeout=180)\n            self._send_json(st, out)\n            self._record(path, st, time.time() - t0)\n        except Exception as exc:\n            logger.error(f\"Error proxy {path}: {exc}\")\n            self._send_json(502, {\"error\": str(exc)})\n            self._record(path, 502, time.time() - t0)\n\n    def log_message(self, format, *args):\n        return\n\n\nif __name__ == \"__main__\":\n    logger.info(f\"{SERVICE_NAME} escuchando en puerto {PORT}\")\n    ThreadingHTTPServer((\"0.0.0.0\", PORT), Handler).serve_forever()\n","mail_app.py":"from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\nimport json, os, time\nfrom urllib.parse import urlparse, unquote\nimport psycopg, redis\nfrom telemetry import setup_logger, get_tracer\n\nSERVICE_NAME = \"mail-service\"\nPORT = int(os.environ.get(\"PORT\", \"8003\"))\nDB_HOST = os.environ.get(\"POSTGRES_HOST\", \"10.96.128.6\")\nDB_PORT = int(os.environ.get(\"POSTGRES_PORT\", \"5432\"))\nDB_NAME = os.environ.get(\"POSTGRES_DB\", \"telegram_ai\")\nDB_USER = os.environ.get(\"POSTGRES_USER\", \"ai_admin\")\nDB_PASS = os.environ.get(\"POSTGRES_PASSWORD\", \"\")\nREDIS_HOST = os.environ.get(\"REDIS_HOST\", \"10.99.186.120\")\nREDIS_PORT = int(os.environ.get(\"REDIS_PORT\", \"6379\"))\n\nlogger = setup_logger(SERVICE_NAME)\ntracer = get_tracer(SERVICE_NAME)\nHTTP_COUNTS = {}\nLATENCY_SUM = 0.0\nLATENCY_CNT = 0\nMAILS_SENT = {}\n\ndef get_db():\n    return psycopg.connect(host=DB_HOST, port=DB_PORT, dbname=DB_NAME, user=DB_USER, password=DB_PASS)\n\ndef get_redis():\n    return redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)\n\ndef init_db():\n    with get_db() as conn:\n        with conn.cursor() as cur:\n            cur.execute(\"\"\"\n                CREATE TABLE IF NOT EXISTS saas_emails (\n                    id SERIAL PRIMARY KEY,\n                    sender_email TEXT NOT NULL,\n                    recipient_email TEXT NOT NULL,\n                    subject TEXT NOT NULL,\n                    body TEXT NOT NULL,\n                    tag TEXT NOT NULL DEFAULT 'enviado',\n                    created_at TIMESTAMP DEFAULT NOW()\n                );\n            \"\"\")\n        conn.commit()\n\nclass Handler(BaseHTTPRequestHandler):\n    def _send_json(self, code: int, payload: dict):\n        raw = json.dumps(payload, default=str).encode(\"utf-8\")\n        self.send_response(code)\n        self.send_header(\"Content-Type\", \"application/json; charset=utf-8\")\n        self.send_header(\"Content-Length\", str(len(raw)))\n        self.end_headers()\n        self.wfile.write(raw)\n\n    def _record(self, path: str, code: int, elapsed: float):\n        global LATENCY_SUM, LATENCY_CNT\n        HTTP_COUNTS[(path, code)] = HTTP_COUNTS.get((path, code), 0) + 1\n        LATENCY_SUM += elapsed\n        LATENCY_CNT += 1\n\n    def do_GET(self):\n        t0 = time.time()\n        parsed = urlparse(self.path)\n        if parsed.path == \"/health\":\n            self._send_json(200, {\"status\": \"ok\", \"service\": SERVICE_NAME})\n            self._record(\"/health\", 200, time.time() - t0)\n            return\n        if parsed.path == \"/metrics\":\n            lines = [\"# HELP http_requests_total Total HTTP requests\", \"# TYPE http_requests_total counter\"]\n            for (p, c), v in HTTP_COUNTS.items():\n                lines.append(f'http_requests_total{{service=\"{SERVICE_NAME}\",path=\"{p}\",status=\"{c}\"}} {v}')\n            lines += [\n                \"# HELP http_request_duration_seconds_sum Total duration\",\n                \"# TYPE http_request_duration_seconds_sum counter\",\n                f'http_request_duration_seconds_sum{{service=\"{SERVICE_NAME}\"}} {LATENCY_SUM:.6f}',\n                \"# HELP http_request_duration_seconds_count Total count\",\n                \"# TYPE http_request_duration_seconds_count counter\",\n                f'http_request_duration_seconds_count{{service=\"{SERVICE_NAME}\"}} {LATENCY_CNT}',\n                \"# HELP nubemex_emails_dispatched_total Emails stored by tag\",\n                \"# TYPE nubemex_emails_dispatched_total counter\",\n            ]\n            for tag, v in MAILS_SENT.items():\n                lines.append(f'nubemex_emails_dispatched_total{{tag=\"{tag}\"}} {v}')\n            raw = (\"\\n\".join(lines) + \"\\n\").encode(\"utf-8\")\n            self.send_response(200)\n            self.send_header(\"Content-Type\", \"text/plain; version=0.0.4\")\n            self.send_header(\"Content-Length\", str(len(raw)))\n            self.end_headers()\n            self.wfile.write(raw)\n            return\n        if parsed.path == \"/inbox\":\n            email = \"\"\n            for part in parsed.query.split(\"\u0026\"):\n                if part.startswith(\"email=\"):\n                    email = unquote(part.split(\"=\", 1)[1]).lower().strip()\n            with get_db() as conn:\n                with conn.cursor() as cur:\n                    cur.execute(\"SELECT sender_email, recipient_email, subject, body, tag, to_char(created_at, 'HH24:MI ? DD/MM') FROM saas_emails WHERE recipient_email = %s ORDER BY id DESC LIMIT 40\", (email,))\n                    inbox = [{\"sender_email\": r[0], \"recipient_email\": r[1], \"subject\": r[2], \"body\": r[3], \"tag\": r[4], \"created_at\": r[5]} for r in cur.fetchall()]\n                    cur.execute(\"SELECT sender_email, recipient_email, subject, body, tag, to_char(created_at, 'HH24:MI ? DD/MM') FROM saas_emails WHERE sender_email = %s ORDER BY id DESC LIMIT 40\", (email,))\n                    sent = [{\"sender_email\": r[0], \"recipient_email\": r[1], \"subject\": r[2], \"body\": r[3], \"tag\": r[4], \"created_at\": r[5]} for r in cur.fetchall()]\n                    cur.execute(\"SELECT full_name, email, company, plan FROM saas_accounts ORDER BY created_at DESC LIMIT 20\")\n                    directory = [{\"full_name\": r[0], \"email\": r[1], \"company\": r[2], \"plan\": r[3]} for r in cur.fetchall()]\n            self._send_json(200, {\"inbox\": inbox, \"sent\": sent, \"directory\": directory})\n            self._record(\"/inbox\", 200, time.time() - t0)\n            return\n        self._send_json(404, {\"error\": \"Not found\"})\n        self._record(parsed.path, 404, time.time() - t0)\n\n    def do_POST(self):\n        t0 = time.time()\n        path = urlparse(self.path).path\n        if path != \"/send\":\n            self._send_json(404, {\"error\": \"Not found\"})\n            self._record(path, 404, time.time() - t0)\n            return\n        length = int(self.headers.get(\"Content-Length\", \"0\"))\n        body = json.loads(self.rfile.read(length) or b\"{}\")\n        sender = (body.get(\"sender\") or \"\").lower().strip()\n        recipient = (body.get(\"recipient\") or \"\").lower().strip()\n        subject = (body.get(\"subject\") or \"\").strip()\n        msg_body = (body.get(\"body\") or \"\").strip()\n        tag = (body.get(\"tag\") or \"enviado\").strip()\n        if not recipient or \"@\" not in recipient or not subject or not msg_body:\n            self._send_json(400, {\"error\": \"Completa destinatario valido, asunto y mensaje.\"})\n            self._record(path, 400, time.time() - t0)\n            return\n        with get_db() as conn:\n            with conn.cursor() as cur:\n                cur.execute(\"INSERT INTO saas_emails (sender_email, recipient_email, subject, body, tag) VALUES (%s, %s, %s, %s, %s)\", (sender, recipient, subject, msg_body, tag))\n            conn.commit()\n        try:\n            get_redis().lpush(\"mail_events\", json.dumps({\"from\": sender, \"to\": recipient, \"subject\": subject}))\n        except Exception:\n            pass\n        MAILS_SENT[tag] = MAILS_SENT.get(tag, 0) + 1\n        logger.info(f\"Correo guardado de={sender} para={recipient} tag={tag}\")\n        self._send_json(200, {\"ok\": True})\n        self._record(path, 200, time.time() - t0)\n\n    def log_message(self, format, *args):\n        return\n\nif __name__ == \"__main__\":\n    init_db()\n    logger.info(f\"{SERVICE_NAME} escuchando en puerto {PORT}\")\n    ThreadingHTTPServer((\"0.0.0.0\", PORT), Handler).serve_forever()\n","requirements.txt":"psycopg[binary]==3.2.3\nredis==5.2.0\nopentelemetry-api==1.27.0\nopentelemetry-sdk==1.27.0\nopentelemetry-exporter-otlp-proto-http==1.27.0\n","telemetry.py":"import json\nimport logging\nimport os\nimport sys\nimport time\nfrom urllib.request import Request, urlopen\n\ntry:\n    from opentelemetry import trace\n    from opentelemetry.sdk.resources import Resource\n    from opentelemetry.sdk.trace import TracerProvider\n    from opentelemetry.sdk.trace.export import BatchSpanProcessor\n    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter\n    OTEL_AVAILABLE = True\nexcept Exception:\n    OTEL_AVAILABLE = False\n\n\nclass JsonTraceFormatter(logging.Formatter):\n    def __init__(self, service_name: str):\n        super().__init__()\n        self.service_name = service_name\n\n    def format(self, record: logging.LogRecord) -\u003e str:\n        trace_id = getattr(record, \"trace_id\", None)\n        if not trace_id and OTEL_AVAILABLE:\n            span = trace.get_current_span()\n            ctx = span.get_span_context() if span else None\n            if ctx and ctx.is_valid:\n                trace_id = format(ctx.trace_id, \"032x\")\n        payload = {\n            \"timestamp\": time.strftime(\"%Y-%m-%dT%H:%M:%SZ\", time.gmtime(record.created)),\n            \"level\": record.levelname,\n            \"service\": self.service_name,\n            \"message\": record.getMessage(),\n            \"trace_id\": trace_id or \"no-trace\",\n        }\n        return json.dumps(payload, ensure_ascii=False)\n\n\ndef setup_logger(service_name: str) -\u003e logging.Logger:\n    logger = logging.getLogger(service_name)\n    logger.setLevel(logging.INFO)\n    logger.handlers.clear()\n    handler = logging.StreamHandler(sys.stdout)\n    handler.setFormatter(JsonTraceFormatter(service_name))\n    logger.addHandler(handler)\n    logger.propagate = False\n\n    endpoint = os.environ.get(\"OTEL_EXPORTER_OTLP_ENDPOINT\", \"\").strip()\n    if endpoint and OTEL_AVAILABLE:\n        try:\n            resource = Resource.create({\"service.name\": service_name})\n            provider = TracerProvider(resource=resource)\n            exporter = OTLPSpanExporter(endpoint=f\"{endpoint.rstrip('/')}/v1/traces\")\n            provider.add_span_processor(BatchSpanProcessor(exporter))\n            trace.set_tracer_provider(provider)\n        except Exception:\n            pass\n    return logger\n\n\ndef get_tracer(service_name: str):\n    if OTEL_AVAILABLE:\n        return trace.get_tracer(service_name)\n    return None\n\n\ndef http_json(method: str, url: str, payload: dict | None = None, headers: dict | None = None, timeout: int = 180):\n    hdrs = {\"Content-Type\": \"application/json\"}\n    if headers:\n        hdrs.update(headers)\n    data = json.dumps(payload).encode(\"utf-8\") if payload is not None else None\n    req = Request(url, data=data, headers=hdrs, method=method)\n    with urlopen(req, timeout=timeout) as resp:\n        raw = resp.read().decode(\"utf-8\")\n        return resp.status, json.loads(raw) if raw else {}\n"},"kind":"ConfigMap","metadata":{"annotations":{},"creationTimestamp":null,"name":"nubemex-py-code","namespace":"ai-apps"}}
+  creationTimestamp: "2026-12-04T12:00:59Z"
+  name: nubemex-py-code
+  namespace: ai-apps
+  resourceVersion: "107600"
+  uid: fdb2a057-cb51-429a-8a9b-69e38fdbdf73

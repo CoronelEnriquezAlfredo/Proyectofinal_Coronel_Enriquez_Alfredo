@@ -1,0 +1,1163 @@
+apiVersion: v1
+data:
+  web_demo.py: |
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    import os
+    import time
+    from urllib.parse import urlparse, unquote
+    import psycopg
+    import redis
+    import requests
+
+    DB_HOST = os.environ.get("POSTGRES_SERVICE_HOST") or os.environ.get("POSTGRES_HOST", "10.96.128.6")
+    DB_PORT = int(os.environ.get("POSTGRES_SERVICE_PORT") or os.environ.get("POSTGRES_PORT", "5432"))
+    DB_NAME = os.environ.get("POSTGRES_DB", "telegram_ai")
+    DB_USER = os.environ.get("POSTGRES_USER", "ai_admin")
+    DB_PASS = os.environ.get("POSTGRES_PASSWORD", "")
+
+    REDIS_HOST = os.environ.get("REDIS_SERVICE_HOST") or os.environ.get("REDIS_HOST", "10.99.186.120")
+    REDIS_PORT = int(os.environ.get("REDIS_SERVICE_PORT") or os.environ.get("REDIS_PORT", "6379"))
+
+    OLLAMA_HOST = os.environ.get("OLLAMA_SERVICE_HOST") or "10.109.62.204"
+    OLLAMA_PORT = os.environ.get("OLLAMA_SERVICE_PORT") or "11434"
+    OLLAMA_URL = f"http://{OLLAMA_HOST}:{OLLAMA_PORT}"
+    OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:0.5b")
+    WEB_PORT = int(os.environ.get("WEB_PORT", "8080"))
+
+    PLANS = {
+        "Starter": {"credits": 5, "price": "Gratis", "tools": ["chat"]},
+        "Pro": {"credits": 15, "price": "$299/mes", "tools": ["chat", "email_gen"]},
+        "Enterprise": {"credits": 50, "price": "$899/mes", "tools": ["chat", "email_gen", "exec_summary"]},
+    }
+
+
+    def get_db():
+        return psycopg.connect(
+            host=DB_HOST, port=DB_PORT, dbname=DB_NAME, user=DB_USER, password=DB_PASS
+        )
+
+
+    def get_redis():
+        return redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+
+
+    def init_schema():
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS saas_accounts (
+                        email TEXT PRIMARY KEY,
+                        full_name TEXT NOT NULL,
+                        password TEXT NOT NULL,
+                        company TEXT NOT NULL,
+                        plan TEXT NOT NULL DEFAULT 'Starter',
+                        credits INTEGER NOT NULL DEFAULT 5,
+                        created_at TIMESTAMP DEFAULT NOW()
+                    );
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS saas_messages (
+                        id SERIAL PRIMARY KEY,
+                        email TEXT NOT NULL REFERENCES saas_accounts(email) ON DELETE CASCADE,
+                        session_id TEXT NOT NULL DEFAULT 'default',
+                        session_title TEXT NOT NULL DEFAULT 'Conversacion General',
+                        tool TEXT NOT NULL DEFAULT 'chat',
+                        role TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        model_used TEXT,
+                        created_at TIMESTAMP DEFAULT NOW()
+                    );
+                """)
+                cur.execute("ALTER TABLE saas_messages ADD COLUMN IF NOT EXISTS session_id TEXT NOT NULL DEFAULT 'default';")
+                cur.execute("ALTER TABLE saas_messages ADD COLUMN IF NOT EXISTS session_title TEXT NOT NULL DEFAULT 'Conversacion General';")
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS saas_emails (
+                        id SERIAL PRIMARY KEY,
+                        sender_email TEXT NOT NULL,
+                        recipient_email TEXT NOT NULL,
+                        subject TEXT NOT NULL,
+                        body TEXT NOT NULL,
+                        tag TEXT NOT NULL DEFAULT 'general',
+                        created_at TIMESTAMP DEFAULT NOW()
+                    );
+                """)
+            conn.commit()
+
+
+    def store_internal_email(sender: str, recipient: str, subject: str, body: str, tag: str = "sistema"):
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO saas_emails (sender_email, recipient_email, subject, body, tag) VALUES (%s, %s, %s, %s, %s)",
+                    (sender.lower().strip(), recipient.lower().strip(), subject, body, tag),
+                )
+            conn.commit()
+        try:
+            get_redis().lpush("mail_queue_log", json.dumps({"from": sender, "to": recipient, "subject": subject}))
+        except Exception:
+            pass
+
+
+    HTML_PAGE = """<!doctype html>
+    <html lang="es">
+    <head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width,initial-scale=1"/>
+    <title>NubeMex AI Studio ? Workspace</title>
+    <style>
+      * { box-sizing: border-box; }
+      body { margin: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background: #0b0f19; color: #ececec; }
+      .hidden { display: none !important; }
+      button { cursor: pointer; font-family: inherit; }
+
+      /* ================= VISTA 1: LOGIN / REGISTRO ================= */
+      .auth-bg {
+        min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
+        background: radial-gradient(circle at 20% 20%, #1e1b4b 0%, #090d16 60%);
+      }
+      .auth-card {
+        width: 100%; max-width: 440px; background: #111827; border: 1px solid #263147;
+        border-radius: 18px; padding: 28px; box-shadow: 0 24px 60px rgba(0,0,0,0.55);
+      }
+      .brand-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+      .brand-head h1 { margin: 0; font-size: 20px; font-weight: 800; color: #fff; }
+      .brand-pill { background: #10a37f; color: #fff; font-size: 11px; font-weight: 700; padding: 3px 10px; border-radius: 999px; }
+      .auth-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; background: #090d16; padding: 4px; border-radius: 11px; margin-bottom: 18px; }
+      .auth-tab { text-align: center; padding: 9px; border-radius: 8px; font-size: 13px; font-weight: 700; color: #9ca3af; cursor: pointer; }
+      .auth-tab.active { background: #1f2937; color: #fff; }
+      .field-lbl { display: block; font-size: 12px; color: #9ca3af; font-weight: 600; margin-bottom: 4px; }
+      .auth-inp {
+        width: 100%; padding: 11px 13px; border-radius: 10px; border: 1px solid #374151;
+        background: #090d16; color: #f9fafb; font-size: 13.5px; margin-bottom: 12px;
+      }
+      .plan-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 4px 0 16px; }
+      .plan-opt {
+        border: 1px solid #374151; border-radius: 10px; padding: 10px 6px; text-align: center;
+        background: #090d16; cursor: pointer;
+      }
+      .plan-opt.active { border-color: #10a37f; background: rgba(16,163,127,0.14); }
+      .plan-opt strong { display: block; font-size: 13px; color: #fff; }
+      .plan-opt small { font-size: 11px; color: #9ca3af; }
+      .btn-primary {
+        width: 100%; padding: 11px; border: none; border-radius: 10px; background: #10a37f;
+        color: #fff; font-weight: 700; font-size: 14px;
+      }
+      .btn-primary:hover { background: #0e8f6f; }
+
+      /* ================= VISTA 2: HUB DE SERVICIOS ================= */
+      .hub-bg {
+        min-height: 100vh; padding: 32px 20px;
+        background: radial-gradient(circle at 80% 10%, #172554 0%, #090d16 55%);
+      }
+      .hub-container { max-width: 960px; margin: 0 auto; }
+      .hub-top {
+        display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
+        background: #111827; border: 1px solid #263147; border-radius: 14px; padding: 14px 20px; margin-bottom: 24px;
+      }
+      .hub-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+      @media(max-width: 760px){ .hub-cards { grid-template-columns: 1fr; } }
+      .hub-tile {
+        background: #111827; border: 1px solid #263147; border-radius: 18px; padding: 28px;
+        cursor: pointer; transition: transform .15s, border-color .2s;
+      }
+      .hub-tile:hover { transform: translateY(-3px); border-color: #38bdf8; }
+      .hub-tile h2 { margin: 10px 0 8px; font-size: 20px; }
+      .hub-tile p { margin: 0 0 18px; color: #9ca3af; font-size: 14px; line-height: 1.5; }
+      .plan-bar {
+        margin-top: 22px; background: #111827; border: 1px solid #263147; border-radius: 14px;
+        padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
+      }
+      .mini-btn {
+        padding: 8px 13px; border-radius: 9px; border: 1px solid #374151; background: #1f2937;
+        color: #f3f4f6; font-size: 12.5px; font-weight: 600;
+      }
+      .mini-btn.green { background: #10a37f; border-color: #10a37f; color: #fff; }
+
+      /* ================= VISTA 3: ESTILO CHATGPT ================= */
+      .gpt-layout { display: flex; height: 100vh; width: 100vw; overflow: hidden; background: #212121; color: #ececec; }
+      .gpt-sidebar {
+        width: 265px; background: #171717; display: flex; flex-direction: column;
+        padding: 12px; border-right: 1px solid #2a2a2a; flex-shrink: 0;
+      }
+      @media(max-width: 780px){ .gpt-sidebar { display: none; } }
+      .gpt-new-btn {
+        display: flex; align-items: center; justify-content: space-between; width: 100%;
+        padding: 10px 12px; border-radius: 10px; border: 1px solid #333; background: transparent;
+        color: #ececec; font-size: 13.5px; font-weight: 600; margin-bottom: 14px;
+      }
+      .gpt-new-btn:hover { background: #262626; }
+      .gpt-sec-title { font-size: 11px; color: #8e8ea0; font-weight: 700; padding: 6px 10px; text-transform: uppercase; }
+      .gpt-history { flex: 1; overflow-y: auto; }
+      .gpt-chat-item {
+        padding: 9px 11px; border-radius: 8px; font-size: 13px; color: #d1d5db;
+        cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 2px;
+      }
+      .gpt-chat-item:hover, .gpt-chat-item.active { background: #262626; color: #fff; }
+      .gpt-side-foot { border-top: 1px solid #2a2a2a; padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+      .gpt-main { flex: 1; display: flex; flex-direction: column; height: 100vh; position: relative; }
+      .gpt-topbar {
+        height: 54px; padding: 0 20px; display: flex; align-items: center; justify-content: space-between;
+        border-bottom: 1px solid #2c2c2c;
+      }
+      .gpt-model-pill {
+        display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; color: #ececec;
+      }
+      .gpt-model-pill span { font-size: 12px; color: #9ca3af; font-weight: 500; }
+      .gpt-tools { display: flex; gap: 6px; flex-wrap: wrap; }
+      .gpt-tool-chip {
+        padding: 5px 11px; border-radius: 999px; font-size: 12px; border: 1px solid #3a3a3a;
+        background: #2a2a2a; color: #d1d5db; cursor: pointer;
+      }
+      .gpt-tool-chip.active { background: #10a37f; border-color: #10a37f; color: #fff; font-weight: 600; }
+      .gpt-scroll { flex: 1; overflow-y: auto; padding: 24px 16px 140px; }
+      .gpt-thread { max-width: 760px; margin: 0 auto; }
+      .gpt-empty { text-align: center; margin-top: 10vh; }
+      .gpt-empty h2 { font-size: 26px; font-weight: 700; margin-bottom: 8px; color: #fff; }
+      .gpt-empty p { color: #9ca3af; font-size: 14px; margin-bottom: 24px; }
+      .gpt-starters { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; max-width: 620px; margin: 0 auto; text-align: left; }
+      .gpt-starter-card {
+        border: 1px solid #383838; border-radius: 12px; padding: 12px 14px; background: #262626;
+        cursor: pointer; font-size: 13px; color: #d1d5db;
+      }
+      .gpt-starter-card:hover { background: #2f2f2f; }
+      .gpt-row-user { display: flex; justify-content: flex-end; margin-bottom: 22px; }
+      .gpt-bubble-user {
+        background: #2f2f2f; color: #ececec; padding: 12px 16px; border-radius: 18px;
+        max-width: 78%; font-size: 14.5px; line-height: 1.55; white-space: pre-wrap;
+      }
+      .gpt-row-ai { display: flex; gap: 14px; align-items: flex-start; margin-bottom: 24px; }
+      .gpt-avatar {
+        width: 30px; height: 30px; border-radius: 50%; background: #10a37f; color: #fff;
+        display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 13px; flex-shrink: 0; margin-top: 2px;
+      }
+      .gpt-text-ai { flex: 1; font-size: 14.5px; line-height: 1.65; color: #ececec; white-space: pre-wrap; }
+      .gpt-composer-wrap {
+        position: absolute; bottom: 0; left: 0; right: 0;
+        background: linear-gradient(transparent, #212121 28%); padding: 14px 16px 18px;
+      }
+      .gpt-composer {
+        max-width: 760px; margin: 0 auto; background: #2f2f2f; border: 1px solid #424242;
+        border-radius: 24px; padding: 8px 12px 8px 18px; display: flex; align-items: center; gap: 10px;
+        box-shadow: 0 8px 24px rgba(0,0,0,0.3);
+      }
+      .gpt-composer input {
+        flex: 1; background: transparent; border: none; color: #fff; font-size: 14.5px; outline: none;
+      }
+      .gpt-send-btn {
+        width: 34px; height: 34px; border-radius: 50%; border: none; background: #fff; color: #000;
+        font-weight: 900; font-size: 16px; display: flex; align-items: center; justify-content: center;
+      }
+      .gpt-send-btn:hover { background: #d1d5db; }
+      .gpt-foot-note { text-align: center; font-size: 11.5px; color: #8e8ea0; margin-top: 7px; }
+
+      /* ================= VISTA 4: ESTILO GMAIL ================= */
+      .gm-layout { display: flex; flex-direction: column; height: 100vh; width: 100vw; background: #f6f8fc; color: #202124; overflow: hidden; }
+      .gm-header {
+        height: 64px; padding: 8px 18px; display: flex; align-items: center; justify-content: space-between;
+        background: #f6f8fc; border-bottom: 1px solid #e0e4ec; gap: 16px;
+      }
+      .gm-brand { display: flex; align-items: center; gap: 10px; min-width: 210px; }
+      .gm-logo-box {
+        width: 34px; height: 34px; border-radius: 8px; background: linear-gradient(135deg, #ea4335, #fbbc05);
+        color: #fff; font-weight: 900; display: flex; align-items: center; justify-content: center; font-size: 18px;
+      }
+      .gm-brand-text { font-size: 19px; font-weight: 600; color: #3c4043; }
+      .gm-search {
+        flex: 1; max-width: 680px; background: #eaf1fb; border-radius: 24px; padding: 0 16px;
+        height: 44px; display: flex; align-items: center; gap: 10px;
+      }
+      .gm-search input {
+        flex: 1; border: none; background: transparent; outline: none; font-size: 14.5px; color: #202124;
+      }
+      .gm-user-actions { display: flex; align-items: center; gap: 8px; }
+      .gm-nav-btn {
+        padding: 7px 13px; border-radius: 18px; border: 1px solid #dadce0; background: #fff;
+        color: #3c4043; font-size: 12.5px; font-weight: 600;
+      }
+      .gm-nav-btn:hover { background: #f1f3f4; }
+      .gm-body { flex: 1; display: flex; overflow: hidden; }
+      .gm-sidebar { width: 240px; padding: 12px 12px 12px 8px; display: flex; flex-direction: column; flex-shrink: 0; }
+      @media(max-width: 760px){ .gm-sidebar { width: 170px; } }
+      .gm-compose-btn {
+        display: inline-flex; align-items: center; gap: 12px; background: #c2e7ff; color: #001d35;
+        border: none; border-radius: 16px; padding: 15px 22px; font-size: 14px; font-weight: 600;
+        box-shadow: 0 1px 3px rgba(0,0,0,0.12); margin: 4px 0 16px 6px; width: fit-content;
+      }
+      .gm-compose-btn:hover { box-shadow: 0 4px 10px rgba(0,0,0,0.18); background: #b3dffc; }
+      .gm-folder {
+        display: flex; justify-content: space-between; align-items: center; padding: 9px 16px 9px 20px;
+        border-radius: 0 20px 20px 0; font-size: 13.5px; color: #202124; cursor: pointer; margin-bottom: 2px;
+      }
+      .gm-folder:hover { background: #eaeef5; }
+      .gm-folder.active { background: #d3e3fd; font-weight: 700; color: #001d35; }
+      .gm-dir-box { margin-top: auto; padding: 12px; background: #fff; border-radius: 12px; border: 1px solid #e0e4ec; font-size: 12px; }
+      .gm-dir-title { font-weight: 700; color: #5f6368; margin-bottom: 6px; }
+      .gm-dir-item { padding: 4px 0; color: #3c4043; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .gm-dir-item:hover { color: #1a73e8; text-decoration: underline; }
+      .gm-main-pane {
+        flex: 1; background: #fff; border-radius: 16px; margin: 0 16px 16px 0;
+        border: 1px solid #e0e4ec; display: flex; flex-direction: column; overflow: hidden;
+      }
+      .gm-toolbar {
+        height: 46px; padding: 0 16px; border-bottom: 1px solid #f1f3f4;
+        display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: #5f6368;
+      }
+      .gm-list { flex: 1; overflow-y: auto; }
+      .gm-row {
+        display: grid; grid-template-columns: 210px 1fr 110px; align-items: center; gap: 12px;
+        padding: 11px 18px; border-bottom: 1px solid #f1f3f4; cursor: pointer; font-size: 13.5px;
+      }
+      .gm-row:hover { box-shadow: inset 1px 0 0 #dadce0, inset -1px 0 0 #dadce0, 0 1px 2px rgba(60,64,67,.15); background: #f8fafd; }
+      .gm-row-sender { font-weight: 700; color: #202124; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .gm-row-center { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #5f6368; }
+      .gm-row-subj { font-weight: 700; color: #202124; }
+      .gm-tag { background: #e8eaed; color: #3c4043; font-size: 11px; padding: 2px 7px; border-radius: 4px; margin-right: 6px; font-weight: 600; }
+      .gm-row-date { text-align: right; font-size: 12px; color: #5f6368; font-weight: 600; }
+      .gm-read-view { padding: 24px 28px; overflow-y: auto; flex: 1; }
+      .gm-read-subj { font-size: 22px; font-weight: 400; color: #202124; margin: 12px 0 18px; }
+      .gm-read-meta { display: flex; justify-content: space-between; align-items: center; padding-bottom: 14px; border-bottom: 1px solid #f1f3f4; margin-bottom: 18px; }
+      .gm-read-body { font-size: 14.5px; line-height: 1.65; color: #202124; white-space: pre-wrap; }
+
+      /* Modal flotante estilo Gmail */
+      .gm-compose-modal {
+        position: fixed; bottom: 0; right: 28px; width: 460px; max-width: calc(100vw - 32px);
+        background: #fff; border-radius: 12px 12px 0 0; box-shadow: 0 8px 30px rgba(0,0,0,0.28);
+        border: 1px solid #dadce0; z-index: 50; display: flex; flex-direction: column;
+      }
+      .gm-modal-head {
+        background: #f2f6fc; padding: 10px 16px; border-radius: 12px 12px 0 0;
+        display: flex; justify-content: space-between; align-items: center; font-size: 13.5px; font-weight: 700; color: #041e49;
+      }
+      .gm-modal-inp {
+        border: none; border-bottom: 1px solid #f1f3f4; padding: 10px 16px; font-size: 13.5px; outline: none; color: #202124;
+      }
+      .gm-modal-txt {
+        border: none; padding: 12px 16px; font-size: 13.5px; outline: none; resize: none; height: 190px; font-family: inherit; color: #202124;
+      }
+      .gm-modal-foot { padding: 10px 16px; display: flex; justify-content: space-between; align-items: center; border-top: 1px solid #f1f3f4; }
+      .gm-send-btn {
+        background: #0b57d0; color: #fff; border: none; border-radius: 18px; padding: 9px 22px; font-weight: 600; font-size: 13.5px;
+      }
+      .gm-send-btn:hover { background: #0842a0; }
+
+      .toast {
+        position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+        background: #323232; color: #fff; padding: 10px 18px; border-radius: 8px;
+        font-size: 13px; z-index: 99; box-shadow: 0 6px 20px rgba(0,0,0,0.35);
+      }
+    </style>
+    </head>
+    <body>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- ==================== VISTA 1: LOGIN / REGISTRO ==================== -->
+    <div id="view-auth" class="auth-bg">
+      <div class="auth-card">
+        <div class="brand-head">
+          <h1>NubeMex AI Studio</h1>
+          <span class="brand-pill">K8s Cloud SaaS</span>
+        </div>
+        <div class="auth-tabs">
+          <div class="auth-tab active" id="tabLogin" onclick="switchAuth('login')">Iniciar Sesion</div>
+          <div class="auth-tab" id="tabReg" onclick="switchAuth('register')">Crear Cuenta</div>
+        </div>
+
+        <div id="formLogin">
+          <label class="field-lbl">Correo Corporativo</label>
+          <input id="loginEmail" class="auth-inp" type="email" placeholder="nombre@empresa.mx"/>
+          <label class="field-lbl">Contrasena</label>
+          <input id="loginPass" class="auth-inp" type="password" placeholder="????????"/>
+          <button class="btn-primary" onclick="doLogin()">Continuar</button>
+        </div>
+
+        <div id="formRegister" class="hidden">
+          <label class="field-lbl">Nombre Completo</label>
+          <input id="regName" class="auth-inp" type="text" placeholder="Ej. Carlos Mendoza"/>
+          <label class="field-lbl">Correo Corporativo (Guarda tus chats y buzon)</label>
+          <input id="regEmail" class="auth-inp" type="email" placeholder="carlos@nubemex.mx"/>
+          <label class="field-lbl">Empresa</label>
+          <input id="regCompany" class="auth-inp" type="text" placeholder="Ej. Transportes del Bajio"/>
+          <label class="field-lbl">Contrasena</label>
+          <input id="regPass" class="auth-inp" type="password" placeholder="Crea tu contrasena"/>
+          <label class="field-lbl">Plan de Suscripcion</label>
+          <div class="plan-grid">
+            <div class="plan-opt active" data-plan="Starter" onclick="selectPlan(this)"><strong>Starter</strong><small>5 cred ? Chat</small></div>
+            <div class="plan-opt" data-plan="Pro" onclick="selectPlan(this)"><strong>Pro</strong><small>15 cred ? +Mail</small></div>
+            <div class="plan-opt" data-plan="Enterprise" onclick="selectPlan(this)"><strong>Enterprise</strong><small>50 cred ? Full</small></div>
+          </div>
+          <button class="btn-primary" onclick="doRegister()">Crear Cuenta y Entrar</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== VISTA 2: SELECTOR DE SERVICIOS ==================== -->
+    <div id="view-hub" class="hub-bg hidden">
+      <div class="hub-container">
+        <div class="hub-top">
+          <div>
+            <strong style="font-size:16px;" id="hubWelcome">Hola</strong>
+            <div style="font-size:12.5px;color:#9ca3af;" id="hubSub">-</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span style="background:#1f2937;padding:6px 12px;border-radius:999px;font-size:12px;">Plan: <strong id="hubPlan">-</strong></span>
+            <span style="background:#1f2937;padding:6px 12px;border-radius:999px;font-size:12px;">Creditos: <strong id="hubCredits">0</strong></span>
+            <button class="mini-btn" onclick="logout()">Salir</button>
+          </div>
+        </div>
+
+        <div class="hub-cards">
+          <div class="hub-tile" onclick="openGPT()">
+            <div style="font-size:32px;">&#10024;</div>
+            <h2>NubeMex GPT (Ollama AI)</h2>
+            <p>Interfaz conversacional estilo ChatGPT conectada a <strong>""" + OLLAMA_MODEL + """</strong>. Valida tus creditos y nivel de plan, y guarda tus hilos de conversacion vinculados a tu correo en PostgreSQL.</p>
+            <button class="btn-primary" style="width:auto;padding:10px 20px;">Abrir Chat IA &rarr;</button>
+          </div>
+
+          <div class="hub-tile" onclick="openGmail()">
+            <div style="font-size:32px;">&#9993;</div>
+            <h2>NubeMex Mail (Buzon Interno)</h2>
+            <p>Cliente de correo estilo Gmail dentro del cluster. Consulta tu bandeja de entrada, enviados, alertas de suscripcion y borradores despachados por la IA.</p>
+            <button class="mini-btn" style="padding:10px 20px;font-size:14px;">Abrir Correo &rarr;</button>
+          </div>
+        </div>
+
+        <div class="plan-bar">
+          <span style="font-size:13px;color:#9ca3af;">Cambiar o recargar suscripcion en vivo:</span>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="mini-btn" onclick="upgradePlan('Starter')">Starter (5 cred)</button>
+            <button class="mini-btn" onclick="upgradePlan('Pro')">Pro (15 cred)</button>
+            <button class="mini-btn green" onclick="upgradePlan('Enterprise')">Enterprise (50 cred)</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== VISTA 3: INTERFAZ TIPO CHATGPT ==================== -->
+    <div id="view-gpt" class="gpt-layout hidden">
+      <aside class="gpt-sidebar">
+        <button class="gpt-new-btn" onclick="newGPTSession()">
+          <span>+ Nuevo chat</span>
+          <span style="font-size:12px;color:#8e8ea0;">&#9998;</span>
+        </button>
+        <div class="gpt-sec-title">Historial de tu cuenta</div>
+        <div class="gpt-history" id="gptSessionList"></div>
+        <div class="gpt-side-foot">
+          <div style="font-size:12px;color:#9ca3af;padding:4px 8px;" id="gptSideUser">-</div>
+          <button class="gpt-new-btn" style="margin:0;" onclick="openGmail()">&#9993; Ir a NubeMex Mail</button>
+          <button class="gpt-new-btn" style="margin:0;" onclick="showView('hub')">&larr; Cambiar Servicio / Plan</button>
+        </div>
+      </aside>
+
+      <main class="gpt-main">
+        <div class="gpt-topbar">
+          <div class="gpt-model-pill">
+            NubeMex GPT <span>(""" + OLLAMA_MODEL + """ ? <strong id="gptTopCredits">0</strong> cred)</span>
+          </div>
+          <div class="gpt-tools">
+            <div class="gpt-tool-chip active" data-tool="chat" onclick="setGPTTool(this)">Chat (Todos)</div>
+            <div class="gpt-tool-chip" data-tool="email_gen" onclick="setGPTTool(this)">Redactor Correo (Pro+)</div>
+            <div class="gpt-tool-chip" data-tool="exec_summary" onclick="setGPTTool(this)">Resumen BI (Enterprise)</div>
+            <button class="mini-btn" onclick="showView('hub')">Inicio</button>
+          </div>
+        </div>
+
+        <div class="gpt-scroll" id="gptScrollArea">
+          <div class="gpt-thread" id="gptThread"></div>
+        </div>
+
+        <div class="gpt-composer-wrap">
+          <form class="gpt-composer" onsubmit="sendGPTMessage(event)">
+            <input id="gptInput" type="text" placeholder="Envia un mensaje a NubeMex GPT..." autocomplete="off" required/>
+            <button type="submit" class="gpt-send-btn" title="Enviar">&uarr;</button>
+          </form>
+          <div class="gpt-foot-note">Plan <strong id="gptFootPlan">-</strong> ? Cada consulta consume 1 credito y se guarda en PostgreSQL bajo <span id="gptFootEmail">-</span>.</div>
+        </div>
+      </main>
+    </div>
+
+    <!-- ==================== VISTA 4: INTERFAZ TIPO GMAIL ==================== -->
+    <div id="view-gmail" class="gm-layout hidden">
+      <header class="gm-header">
+        <div class="gm-brand">
+          <div class="gm-logo-box">M</div>
+          <div class="gm-brand-text">NubeMex Mail</div>
+        </div>
+        <div class="gm-search">
+          <span>&#128269;</span>
+          <input id="gmSearchInput" type="text" placeholder="Buscar en el correo..." oninput="renderGmailList()"/>
+        </div>
+        <div class="gm-user-actions">
+          <span style="font-size:12.5px;color:#5f6368;font-weight:600;" id="gmUserBadge">-</span>
+          <button class="gm-nav-btn" onclick="openGPT()">Abrir Chat IA</button>
+          <button class="gm-nav-btn" onclick="showView('hub')">Inicio</button>
+        </div>
+      </header>
+
+      <div class="gm-body">
+        <aside class="gm-sidebar">
+          <button class="gm-compose-btn" onclick="openComposeModal()">&#9998; Redactar</button>
+          <div class="gm-folder active" id="fld-inbox" onclick="setGmailFolder('inbox')">
+            <span>&#128229; Recibidos</span>
+            <span id="cnt-inbox">0</span>
+          </div>
+          <div class="gm-folder" id="fld-sent" onclick="setGmailFolder('sent')">
+            <span>&#128228; Enviados</span>
+            <span id="cnt-sent">0</span>
+          </div>
+          <div class="gm-folder" id="fld-ia" onclick="setGmailFolder('ia')">
+            <span>&#10024; Borradores IA</span>
+            <span id="cnt-ia">0</span>
+          </div>
+
+          <div class="gm-dir-box">
+            <div class="gm-dir-title">Contactos en el Cluster</div>
+            <div id="gmDirectory"></div>
+          </div>
+        </aside>
+
+        <section class="gm-main-pane">
+          <div class="gm-toolbar">
+            <div>
+              <strong id="gmFolderTitle" style="color:#202124;">Recibidos</strong>
+              <span style="margin-left:10px;font-size:12px;">Buzon interno PostgreSQL</span>
+            </div>
+            <button class="gm-nav-btn" onclick="loadGmailData()">&#8635; Actualizar</button>
+          </div>
+
+          <div class="gm-list" id="gmListView"></div>
+          <div class="gm-read-view hidden" id="gmReadView"></div>
+        </section>
+      </div>
+
+      <!-- Ventana flotante Redactar estilo Gmail -->
+      <div id="gmComposeModal" class="gm-compose-modal hidden">
+        <div class="gm-modal-head">
+          <span>Mensaje nuevo</span>
+          <span style="cursor:pointer;font-size:16px;" onclick="closeComposeModal()">&times;</span>
+        </div>
+        <input id="gmTo" class="gm-modal-inp" type="email" placeholder="Para"/>
+        <input id="gmSubj" class="gm-modal-inp" type="text" placeholder="Asunto"/>
+        <textarea id="gmBody" class="gm-modal-txt" placeholder="Escribe tu mensaje..."></textarea>
+        <div class="gm-modal-foot">
+          <button class="gm-send-btn" onclick="sendGmail()">Enviar</button>
+          <span style="font-size:12px;color:#5f6368;cursor:pointer;" onclick="closeComposeModal()">Descartar</span>
+        </div>
+      </div>
+    </div>
+
+    <script>
+    let currentUser = null;
+    let regPlan = 'Starter';
+    let activeTool = 'chat';
+    let currentSessionId = 'ses_' + Date.now();
+    let currentSessionTitle = 'Nuevo chat';
+    let allMessages = [];
+    let gmailData = { inbox: [], sent: [], directory: [] };
+    let gmailFolder = 'inbox';
+
+    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+    function showToast(msg) {
+      const t = document.getElementById('toast');
+      t.textContent = msg;
+      t.classList.remove('hidden');
+      setTimeout(() => t.classList.add('hidden'), 4200);
+    }
+
+    function showView(v) {
+      ['auth', 'hub', 'gpt', 'gmail'].forEach(id => document.getElementById('view-' + id).classList.add('hidden'));
+      document.getElementById('view-' + v).classList.remove('hidden');
+    }
+
+    function syncUserHeaders() {
+      if (!currentUser) return;
+      document.getElementById('hubWelcome').textContent = `Bienvenido, ${currentUser.full_name}`;
+      document.getElementById('hubSub').textContent = `${currentUser.email} ? ${currentUser.company}`;
+      document.getElementById('hubPlan').textContent = currentUser.plan;
+      document.getElementById('hubCredits').textContent = currentUser.credits;
+
+      document.getElementById('gptSideUser').textContent = `${currentUser.full_name} (${currentUser.plan})`;
+      document.getElementById('gptTopCredits').textContent = currentUser.credits;
+      document.getElementById('gptFootPlan').textContent = currentUser.plan;
+      document.getElementById('gptFootEmail').textContent = currentUser.email;
+
+      document.getElementById('gmUserBadge').textContent = currentUser.email;
+    }
+
+    /* AUTH */
+    function switchAuth(mode) {
+      document.getElementById('tabLogin').classList.toggle('active', mode === 'login');
+      document.getElementById('tabReg').classList.toggle('active', mode === 'register');
+      document.getElementById('formLogin').classList.toggle('hidden', mode !== 'login');
+      document.getElementById('formRegister').classList.toggle('hidden', mode !== 'register');
+    }
+
+    function selectPlan(el) {
+      document.querySelectorAll('.plan-opt').forEach(x => x.classList.remove('active'));
+      el.classList.add('active');
+      regPlan = el.dataset.plan;
+    }
+
+    async function doRegister() {
+      const payload = {
+        full_name: document.getElementById('regName').value.trim(),
+        email: document.getElementById('regEmail').value.trim(),
+        company: document.getElementById('regCompany').value.trim(),
+        password: document.getElementById('regPass').value,
+        plan: regPlan
+      };
+      const r = await fetch('/api/register', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+      const out = await r.json();
+      if (!r.ok) { showToast(out.error || 'Error al crear cuenta'); return; }
+      currentUser = out.user;
+      syncUserHeaders();
+      showView('hub');
+      showToast('Cuenta creada. Correo de bienvenida enviado a tu buzon.');
+    }
+
+    async function doLogin() {
+      const payload = {
+        email: document.getElementById('loginEmail').value.trim(),
+        password: document.getElementById('loginPass').value
+      };
+      const r = await fetch('/api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+      const out = await r.json();
+      if (!r.ok) { showToast(out.error || 'Credenciales incorrectas'); return; }
+      currentUser = out.user;
+      syncUserHeaders();
+      showView('hub');
+    }
+
+    function logout() {
+      currentUser = null;
+      showView('auth');
+    }
+
+    async function upgradePlan(newPlan) {
+      const r = await fetch('/api/plan', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({email: currentUser.email, plan: newPlan})
+      });
+      const out = await r.json();
+      if (r.ok) {
+        currentUser = out.user;
+        syncUserHeaders();
+        showToast(`Plan actualizado a ${newPlan} (${currentUser.credits} creditos).`);
+      }
+    }
+
+    /* ==================== CHATGPT LOGIC ==================== */
+    async function openGPT() {
+      showView('gpt');
+      await fetchGPTData(true);
+    }
+
+    function newGPTSession() {
+      currentSessionId = 'ses_' + Date.now();
+      currentSessionTitle = 'Nuevo chat';
+      renderGPTSidebar();
+      renderGPTThread();
+    }
+
+    function selectGPTSession(sid, title) {
+      currentSessionId = sid;
+      currentSessionTitle = title;
+      renderGPTSidebar();
+      renderGPTThread();
+    }
+
+    function setGPTTool(el) {
+      document.querySelectorAll('.gpt-tool-chip').forEach(x => x.classList.remove('active'));
+      el.classList.add('active');
+      activeTool = el.dataset.tool;
+    }
+
+    async function fetchGPTData(pickLatest = false) {
+      const r = await fetch('/api/ai/history?email=' + encodeURIComponent(currentUser.email));
+      const out = await r.json();
+      if (out.user) { currentUser = out.user; syncUserHeaders(); }
+      allMessages = out.messages || [];
+      if (pickLatest && allMessages.length > 0) {
+        const last = allMessages[allMessages.length - 1];
+        currentSessionId = last.session_id;
+        currentSessionTitle = last.session_title;
+      }
+      renderGPTSidebar();
+      renderGPTThread();
+    }
+
+    function renderGPTSidebar() {
+      const map = new Map();
+      allMessages.forEach(m => {
+        if (!map.has(m.session_id)) map.set(m.session_id, m.session_title || 'Conversacion');
+      });
+      if (!map.has(currentSessionId)) {
+        map.set(currentSessionId, currentSessionTitle);
+      }
+      const items = Array.from(map.entries()).reverse();
+      document.getElementById('gptSessionList').innerHTML = items.map(([sid, title]) =>
+        `<div class="gpt-chat-item ${sid === currentSessionId ? 'active' : ''}" onclick="selectGPTSession('${esc(sid)}', '${esc(title)}')">${esc(title)}</div>`
+      ).join('');
+    }
+
+    function renderGPTThread() {
+      const msgs = allMessages.filter(m => m.session_id === currentSessionId);
+      const container = document.getElementById('gptThread');
+      if (msgs.length === 0) {
+        container.innerHTML = `
+          <div class="gpt-empty">
+            <h2>?En que puedo ayudarte hoy?</h2>
+            <p>Sesiones guardadas en PostgreSQL para <strong>${esc(currentUser.email)}</strong> ? Plan <strong>${esc(currentUser.plan)}</strong></p>
+            <div class="gpt-starters">
+              <div class="gpt-starter-card" onclick="quickPrompt('Resume las ventajas de desplegar microservicios en Kubernetes')"><strong>Arquitectura Cloud</strong><br>Ventajas de microservicios en Kubernetes</div>
+              <div class="gpt-starter-card" onclick="quickPrompt('Redacta un correo formal proponiendo una reunion de seguimiento')"><strong>Correo Corporativo</strong><br>Propuesta de reunion de seguimiento</div>
+            </div>
+          </div>`;
+        return;
+      }
+      container.innerHTML = msgs.map(m => {
+        if (m.role === 'user') {
+          return `<div class="gpt-row-user"><div class="gpt-bubble-user">${esc(m.content)}</div></div>`;
+        }
+        return `<div class="gpt-row-ai"><div class="gpt-avatar">AI</div><div class="gpt-text-ai">${esc(m.content)}</div></div>`;
+      }).join('');
+      const sc = document.getElementById('gptScrollArea');
+      sc.scrollTop = sc.scrollHeight;
+    }
+
+    function quickPrompt(txt) {
+      document.getElementById('gptInput').value = txt;
+    }
+
+    async function sendGPTMessage(e) {
+      e.preventDefault();
+      const inp = document.getElementById('gptInput');
+      const prompt = inp.value.trim();
+      if (!prompt) return;
+      if (currentSessionTitle === 'Nuevo chat') {
+        currentSessionTitle = prompt.slice(0, 34);
+      }
+      inp.value = '';
+      allMessages.push({session_id: currentSessionId, session_title: currentSessionTitle, tool: activeTool, role: 'user', content: prompt});
+      renderGPTSidebar();
+      renderGPTThread();
+
+      const container = document.getElementById('gptThread');
+      const thinking = document.createElement('div');
+      thinking.className = 'gpt-row-ai';
+      thinking.innerHTML = `<div class="gpt-avatar">AI</div><div class="gpt-text-ai" style="color:#9ca3af;">Generando respuesta con ${esc('""" + OLLAMA_MODEL + """')}...</div>`;
+      container.appendChild(thinking);
+      document.getElementById('gptScrollArea').scrollTop = document.getElementById('gptScrollArea').scrollHeight;
+
+      const r = await fetch('/api/ai/chat', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({
+          email: currentUser.email,
+          session_id: currentSessionId,
+          session_title: currentSessionTitle,
+          tool: activeTool,
+          prompt
+        })
+      });
+      const out = await r.json();
+      if (!r.ok) {
+        allMessages.pop();
+        renderGPTThread();
+        showToast(out.error || 'No se pudo completar la consulta');
+        return;
+      }
+      currentUser = out.user;
+      syncUserHeaders();
+      await fetchGPTData(false);
+    }
+
+    /* ==================== GMAIL LOGIC ==================== */
+    async function openGmail() {
+      showView('gmail');
+      await loadGmailData();
+    }
+
+    async function loadGmailData() {
+      const r = await fetch('/api/mail/inbox?email=' + encodeURIComponent(currentUser.email));
+      const out = await r.json();
+      gmailData = out;
+      document.getElementById('cnt-inbox').textContent = out.inbox.length;
+      document.getElementById('cnt-sent').textContent = out.sent.length;
+      const iaMails = out.inbox.filter(m => m.tag === 'ia_mail');
+      document.getElementById('cnt-ia').textContent = iaMails.length;
+
+      document.getElementById('gmDirectory').innerHTML = (out.directory || []).map(u =>
+        `<div class="gm-dir-item" onclick="composeTo('${esc(u.email)}')" title="Clic para escribirle">${esc(u.full_name)} (${esc(u.email)})</div>`
+      ).join('');
+      renderGmailList();
+    }
+
+    function setGmailFolder(folder) {
+      gmailFolder = folder;
+      ['inbox', 'sent', 'ia'].forEach(f => document.getElementById('fld-' + f).classList.toggle('active', f === folder));
+      const titles = { inbox: 'Recibidos', sent: 'Enviados', ia: 'Borradores generados por IA' };
+      document.getElementById('gmFolderTitle').textContent = titles[folder];
+      document.getElementById('gmReadView').classList.add('hidden');
+      document.getElementById('gmListView').classList.remove('hidden');
+      renderGmailList();
+    }
+
+    function renderGmailList() {
+      const q = (document.getElementById('gmSearchInput').value || '').toLowerCase().trim();
+      let list = gmailFolder === 'sent' ? gmailData.sent : gmailData.inbox;
+      if (gmailFolder === 'ia') {
+        list = gmailData.inbox.filter(m => m.tag === 'ia_mail');
+      }
+      if (q) {
+        list = list.filter(m =>
+          (m.sender_email || '').toLowerCase().includes(q) ||
+          (m.recipient_email || '').toLowerCase().includes(q) ||
+          (m.subject || '').toLowerCase().includes(q) ||
+          (m.body || '').toLowerCase().includes(q)
+        );
+      }
+      const el = document.getElementById('gmListView');
+      if (!list || list.length === 0) {
+        el.innerHTML = `<div style="padding:40px;text-align:center;color:#5f6368;font-size:14px;">No hay mensajes en esta carpeta.</div>`;
+        return;
+      }
+      el.innerHTML = list.map((m, idx) => {
+        const who = gmailFolder === 'sent' ? ('Para: ' + m.recipient_email) : m.sender_email;
+        const snippet = (m.body || '').replace(/\\n/g, ' ').slice(0, 75);
+        return `
+          <div class="gm-row" onclick="openMailDetail(${idx})">
+            <div class="gm-row-sender">${esc(who)}</div>
+            <div class="gm-row-center">
+              <span class="gm-tag">${esc(m.tag)}</span>
+              <span class="gm-row-subj">${esc(m.subject)}</span> ? ${esc(snippet)}
+            </div>
+            <div class="gm-row-date">${esc(m.created_at)}</div>
+          </div>`;
+      }).join('');
+      window._currentMailList = list;
+    }
+
+    function openMailDetail(idx) {
+      const m = (window._currentMailList || [])[idx];
+      if (!m) return;
+      document.getElementById('gmListView').classList.add('hidden');
+      const rv = document.getElementById('gmReadView');
+      rv.classList.remove('hidden');
+      rv.innerHTML = `
+        <button class="gm-nav-btn" onclick="setGmailFolder('${gmailFolder}')">&larr; Volver a la lista</button>
+        <div class="gm-read-subj">${esc(m.subject)} <span class="gm-tag">${esc(m.tag)}</span></div>
+        <div class="gm-read-meta">
+          <div>
+            <strong>De:</strong> ${esc(m.sender_email)}<br>
+            <span style="font-size:12.5px;color:#5f6368;"><strong>Para:</strong> ${esc(m.recipient_email)}</span>
+          </div>
+          <div style="font-size:12.5px;color:#5f6368;">${esc(m.created_at)}</div>
+        </div>
+        <div class="gm-read-body">${esc(m.body)}</div>
+        <div style="margin-top:24px;">
+          <button class="gm-nav-btn" onclick="replyToMail('${esc(m.sender_email)}', '${esc(m.subject)}')">&#8617; Responder</button>
+        </div>
+      `;
+    }
+
+    function openComposeModal() {
+      document.getElementById('gmComposeModal').classList.remove('hidden');
+    }
+
+    function closeComposeModal() {
+      document.getElementById('gmComposeModal').classList.add('hidden');
+    }
+
+    function composeTo(email) {
+      openComposeModal();
+      document.getElementById('gmTo').value = email;
+    }
+
+    function replyToMail(sender, subj) {
+      openComposeModal();
+      document.getElementById('gmTo').value = sender;
+      document.getElementById('gmSubj').value = subj.startsWith('Re:') ? subj : ('Re: ' + subj);
+    }
+
+    async function sendGmail() {
+      const payload = {
+        sender: currentUser.email,
+        recipient: document.getElementById('gmTo').value.trim(),
+        subject: document.getElementById('gmSubj').value.trim(),
+        body: document.getElementById('gmBody').value.trim()
+      };
+      const r = await fetch('/api/mail/send', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+      const out = await r.json();
+      if (!r.ok) { showToast(out.error || 'Error al enviar'); return; }
+      document.getElementById('gmTo').value = '';
+      document.getElementById('gmSubj').value = '';
+      document.getElementById('gmBody').value = '';
+      closeComposeModal();
+      showToast('Mensaje enviado.');
+      await loadGmailData();
+    }
+    </script>
+    </body>
+    </html>
+    """
+
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send_json(self, code: int, payload: dict):
+            raw = json.dumps(payload, default=str).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/ai/history":
+                email = ""
+                for part in parsed.query.split("&"):
+                    if part.startswith("email="):
+                        email = unquote(part.split("=", 1)[1]).lower().strip()
+                with get_db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT email, full_name, company, plan, credits FROM saas_accounts WHERE email = %s", (email,))
+                        u = cur.fetchone()
+                        cur.execute(
+                            "SELECT session_id, session_title, tool, role, content FROM saas_messages WHERE email = %s ORDER BY id ASC LIMIT 120",
+                            (email,),
+                        )
+                        msgs = [
+                            {"session_id": r[0], "session_title": r[1], "tool": r[2], "role": r[3], "content": r[4]}
+                            for r in cur.fetchall()
+                        ]
+                user_obj = {"email": u[0], "full_name": u[1], "company": u[2], "plan": u[3], "credits": u[4]} if u else None
+                self._send_json(200, {"user": user_obj, "messages": msgs})
+                return
+
+            if parsed.path == "/api/mail/inbox":
+                email = ""
+                for part in parsed.query.split("&"):
+                    if part.startswith("email="):
+                        email = unquote(part.split("=", 1)[1]).lower().strip()
+                with get_db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT sender_email, recipient_email, subject, body, tag, to_char(created_at, 'HH24:MI ? DD/MM') FROM saas_emails WHERE recipient_email = %s ORDER BY id DESC LIMIT 40",
+                            (email,),
+                        )
+                        inbox = [
+                            {"sender_email": r[0], "recipient_email": r[1], "subject": r[2], "body": r[3], "tag": r[4], "created_at": r[5]}
+                            for r in cur.fetchall()
+                        ]
+                        cur.execute(
+                            "SELECT sender_email, recipient_email, subject, body, tag, to_char(created_at, 'HH24:MI ? DD/MM') FROM saas_emails WHERE sender_email = %s ORDER BY id DESC LIMIT 40",
+                            (email,),
+                        )
+                        sent = [
+                            {"sender_email": r[0], "recipient_email": r[1], "subject": r[2], "body": r[3], "tag": r[4], "created_at": r[5]}
+                            for r in cur.fetchall()
+                        ]
+                        cur.execute("SELECT full_name, email, company, plan FROM saas_accounts ORDER BY created_at DESC LIMIT 20")
+                        directory = [{"full_name": r[0], "email": r[1], "company": r[2], "plan": r[3]} for r in cur.fetchall()]
+                self._send_json(200, {"inbox": inbox, "sent": sent, "directory": directory})
+                return
+
+            raw = HTML_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            path = urlparse(self.path).path
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+
+            if path == "/api/register":
+                full_name = (body.get("full_name") or "").strip()
+                email = (body.get("email") or "").lower().strip()
+                company = (body.get("company") or "Empresa Demo").strip()
+                password = (body.get("password") or "").strip()
+                plan = body.get("plan") if body.get("plan") in PLANS else "Starter"
+                if not full_name or not email or "@" not in email or not password:
+                    self._send_json(400, {"error": "Completa nombre, correo valido y contrasena."})
+                    return
+                credits = PLANS[plan]["credits"]
+                try:
+                    with get_db() as conn:
+                        with conn.cursor() as cur:
+                            cur.execute("SELECT 1 FROM saas_accounts WHERE email = %s", (email,))
+                            if cur.fetchone():
+                                self._send_json(409, {"error": "Ese correo ya esta registrado. Usa Iniciar Sesion."})
+                                return
+                            cur.execute(
+                                "INSERT INTO saas_accounts (email, full_name, password, company, plan, credits) VALUES (%s, %s, %s, %s, %s, %s)",
+                                (email, full_name, password, company, plan, credits),
+                            )
+                        conn.commit()
+                    store_internal_email(
+                        "equipo@nubemex-ai.local",
+                        email,
+                        f"Bienvenido a NubeMex AI Studio ? Plan {plan}",
+                        f"Hola {full_name} ({company}),\n\nTu cuenta ({email}) quedo activa en PostgreSQL con el plan {plan} ({credits} creditos disponibles).\n\nYa puedes alternar entre NubeMex GPT y NubeMex Mail desde tu panel.",
+                        "bienvenida",
+                    )
+                    self._send_json(200, {"user": {"email": email, "full_name": full_name, "company": company, "plan": plan, "credits": credits}})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/login":
+                email = (body.get("email") or "").lower().strip()
+                password = (body.get("password") or "").strip()
+                with get_db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT email, full_name, company, plan, credits, password FROM saas_accounts WHERE email = %s", (email,))
+                        row = cur.fetchone()
+                if not row or row[5] != password:
+                    self._send_json(401, {"error": "Correo o contrasena incorrectos."})
+                    return
+                self._send_json(200, {"user": {"email": row[0], "full_name": row[1], "company": row[2], "plan": row[3], "credits": row[4]}})
+                return
+
+            if path == "/api/plan":
+                email = (body.get("email") or "").lower().strip()
+                plan = body.get("plan") if body.get("plan") in PLANS else "Starter"
+                credits = PLANS[plan]["credits"]
+                with get_db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE saas_accounts SET plan = %s, credits = %s WHERE email = %s RETURNING email, full_name, company, plan, credits",
+                            (plan, credits, email),
+                        )
+                        row = cur.fetchone()
+                    conn.commit()
+                if not row:
+                    self._send_json(404, {"error": "Cuenta no encontrada"})
+                    return
+                store_internal_email(
+                    "suscripciones@nubemex-ai.local",
+                    email,
+                    f"Cambio de Suscripcion: Plan {plan}",
+                    f"Hola {row[1]},\n\nTu plan ahora es {plan} con {credits} creditos disponibles.",
+                    "suscripcion",
+                )
+                self._send_json(200, {"user": {"email": row[0], "full_name": row[1], "company": row[2], "plan": row[3], "credits": row[4]}})
+                return
+
+            if path == "/api/mail/send":
+                sender = (body.get("sender") or "").lower().strip()
+                recipient = (body.get("recipient") or "").lower().strip()
+                subject = (body.get("subject") or "").strip()
+                msg_body = (body.get("body") or "").strip()
+                if not recipient or "@" not in recipient or not subject or not msg_body:
+                    self._send_json(400, {"error": "Completa destinatario valido, asunto y mensaje."})
+                    return
+                store_internal_email(sender, recipient, subject, msg_body, "enviado")
+                self._send_json(200, {"ok": True})
+                return
+
+            if path == "/api/ai/chat":
+                email = (body.get("email") or "").lower().strip()
+                session_id = (body.get("session_id") or "default").strip()
+                session_title = (body.get("session_title") or "Conversacion").strip()
+                tool = body.get("tool") or "chat"
+                prompt = (body.get("prompt") or "").strip()
+                if not prompt:
+                    self._send_json(400, {"error": "Escribe una solicitud primero."})
+                    return
+                try:
+                    with get_db() as conn:
+                        with conn.cursor() as cur:
+                            cur.execute("SELECT email, full_name, company, plan, credits FROM saas_accounts WHERE email = %s", (email,))
+                            row = cur.fetchone()
+                        if not row:
+                            self._send_json(404, {"error": "Sesion no valida."})
+                            return
+                        _, full_name, company, plan, credits = row
+                        if tool not in PLANS.get(plan, PLANS["Starter"])["tools"]:
+                            self._send_json(403, {"error": f"Tu plan {plan} no incluye esta herramienta. Cambia a Pro o Enterprise desde Inicio."})
+                            return
+                        if credits <= 0:
+                            self._send_json(402, {"error": f"Sin creditos disponibles en el plan {plan}. Recarga desde Inicio."})
+                            return
+
+                        sys_prompt = f"Eres NubeMex GPT, asistente corporativo de {full_name} ({company}). Responde claro y en espanol."
+                        if tool == "email_gen":
+                            sys_prompt = f"Redacta un correo corporativo profesional en espanol firmado por {full_name} ({company})."
+                        elif tool == "exec_summary":
+                            sys_prompt = f"Genera un resumen ejecutivo estructurado (Diagnostico, Riesgos y 3 Acciones) para {company}."
+
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                "INSERT INTO saas_messages (email, session_id, session_title, tool, role, content) VALUES (%s, %s, %s, %s, 'user', %s)",
+                                (email, session_id, session_title, tool, prompt),
+                            )
+                            cur.execute(
+                                "SELECT role, content FROM saas_messages WHERE email = %s AND session_id = %s ORDER BY id DESC LIMIT 8",
+                                (email, session_id),
+                            )
+                            history = list(reversed(cur.fetchall()))
+                        conn.commit()
+
+                    ollama_msgs = [{"role": "system", "content": sys_prompt}] + [{"role": r, "content": c} for r, c in history]
+                    ai_resp = requests.post(
+                        f"{OLLAMA_URL}/api/chat",
+                        json={"model": OLLAMA_MODEL, "messages": ollama_msgs, "stream": False},
+                        timeout=180,
+                    )
+                    ai_resp.raise_for_status()
+                    reply = ai_resp.json()["message"]["content"].strip()
+
+                    if tool == "email_gen":
+                        store_internal_email(
+                            "ia-redactor@nubemex-ai.local",
+                            email,
+                            f"Borrador IA ? {session_title}",
+                            reply,
+                            "ia_mail",
+                        )
+
+                    with get_db() as conn:
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                "INSERT INTO saas_messages (email, session_id, session_title, tool, role, content, model_used) VALUES (%s, %s, %s, %s, 'assistant', %s, %s)",
+                                (email, session_id, session_title, tool, reply, OLLAMA_MODEL),
+                            )
+                            cur.execute(
+                                "UPDATE saas_accounts SET credits = GREATEST(credits - 1, 0) WHERE email = %s RETURNING email, full_name, company, plan, credits",
+                                (email,),
+                            )
+                            updated = cur.fetchone()
+                        conn.commit()
+
+                    self._send_json(200, {
+                        "reply": reply,
+                        "user": {"email": updated[0], "full_name": updated[1], "company": updated[2], "plan": updated[3], "credits": updated[4]},
+                    })
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            self._send_json(404, {"error": "Not found"})
+
+        def log_message(self, format, *args):
+            return
+
+
+    if __name__ == "__main__":
+        init_schema()
+        ThreadingHTTPServer(("0.0.0.0", WEB_PORT), Handler).serve_forever()
+kind: ConfigMap
+metadata:
+  annotations:
+    kubectl.kubernetes.io/last-applied-configuration: |
+      {"apiVersion":"v1","data":{"web_demo.py":"from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\nimport json\nimport os\nimport time\nfrom urllib.parse import urlparse, unquote\nimport psycopg\nimport redis\nimport requests\n\nDB_HOST = os.environ.get(\"POSTGRES_SERVICE_HOST\") or os.environ.get(\"POSTGRES_HOST\", \"10.96.128.6\")\nDB_PORT = int(os.environ.get(\"POSTGRES_SERVICE_PORT\") or os.environ.get(\"POSTGRES_PORT\", \"5432\"))\nDB_NAME = os.environ.get(\"POSTGRES_DB\", \"telegram_ai\")\nDB_USER = os.environ.get(\"POSTGRES_USER\", \"ai_admin\")\nDB_PASS = os.environ.get(\"POSTGRES_PASSWORD\", \"\")\n\nREDIS_HOST = os.environ.get(\"REDIS_SERVICE_HOST\") or os.environ.get(\"REDIS_HOST\", \"10.99.186.120\")\nREDIS_PORT = int(os.environ.get(\"REDIS_SERVICE_PORT\") or os.environ.get(\"REDIS_PORT\", \"6379\"))\n\nOLLAMA_HOST = os.environ.get(\"OLLAMA_SERVICE_HOST\") or \"10.109.62.204\"\nOLLAMA_PORT = os.environ.get(\"OLLAMA_SERVICE_PORT\") or \"11434\"\nOLLAMA_URL = f\"http://{OLLAMA_HOST}:{OLLAMA_PORT}\"\nOLLAMA_MODEL = os.environ.get(\"OLLAMA_MODEL\", \"qwen2.5:0.5b\")\nWEB_PORT = int(os.environ.get(\"WEB_PORT\", \"8080\"))\n\nPLANS = {\n    \"Starter\": {\"credits\": 5, \"price\": \"Gratis\", \"tools\": [\"chat\"]},\n    \"Pro\": {\"credits\": 15, \"price\": \"$299/mes\", \"tools\": [\"chat\", \"email_gen\"]},\n    \"Enterprise\": {\"credits\": 50, \"price\": \"$899/mes\", \"tools\": [\"chat\", \"email_gen\", \"exec_summary\"]},\n}\n\n\ndef get_db():\n    return psycopg.connect(\n        host=DB_HOST, port=DB_PORT, dbname=DB_NAME, user=DB_USER, password=DB_PASS\n    )\n\n\ndef get_redis():\n    return redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)\n\n\ndef init_schema():\n    with get_db() as conn:\n        with conn.cursor() as cur:\n            cur.execute(\"\"\"\n                CREATE TABLE IF NOT EXISTS saas_accounts (\n                    email TEXT PRIMARY KEY,\n                    full_name TEXT NOT NULL,\n                    password TEXT NOT NULL,\n                    company TEXT NOT NULL,\n                    plan TEXT NOT NULL DEFAULT 'Starter',\n                    credits INTEGER NOT NULL DEFAULT 5,\n                    created_at TIMESTAMP DEFAULT NOW()\n                );\n            \"\"\")\n            cur.execute(\"\"\"\n                CREATE TABLE IF NOT EXISTS saas_messages (\n                    id SERIAL PRIMARY KEY,\n                    email TEXT NOT NULL REFERENCES saas_accounts(email) ON DELETE CASCADE,\n                    session_id TEXT NOT NULL DEFAULT 'default',\n                    session_title TEXT NOT NULL DEFAULT 'Conversacion General',\n                    tool TEXT NOT NULL DEFAULT 'chat',\n                    role TEXT NOT NULL,\n                    content TEXT NOT NULL,\n                    model_used TEXT,\n                    created_at TIMESTAMP DEFAULT NOW()\n                );\n            \"\"\")\n            cur.execute(\"ALTER TABLE saas_messages ADD COLUMN IF NOT EXISTS session_id TEXT NOT NULL DEFAULT 'default';\")\n            cur.execute(\"ALTER TABLE saas_messages ADD COLUMN IF NOT EXISTS session_title TEXT NOT NULL DEFAULT 'Conversacion General';\")\n            cur.execute(\"\"\"\n                CREATE TABLE IF NOT EXISTS saas_emails (\n                    id SERIAL PRIMARY KEY,\n                    sender_email TEXT NOT NULL,\n                    recipient_email TEXT NOT NULL,\n                    subject TEXT NOT NULL,\n                    body TEXT NOT NULL,\n                    tag TEXT NOT NULL DEFAULT 'general',\n                    created_at TIMESTAMP DEFAULT NOW()\n                );\n            \"\"\")\n        conn.commit()\n\n\ndef store_internal_email(sender: str, recipient: str, subject: str, body: str, tag: str = \"sistema\"):\n    with get_db() as conn:\n        with conn.cursor() as cur:\n            cur.execute(\n                \"INSERT INTO saas_emails (sender_email, recipient_email, subject, body, tag) VALUES (%s, %s, %s, %s, %s)\",\n                (sender.lower().strip(), recipient.lower().strip(), subject, body, tag),\n            )\n        conn.commit()\n    try:\n        get_redis().lpush(\"mail_queue_log\", json.dumps({\"from\": sender, \"to\": recipient, \"subject\": subject}))\n    except Exception:\n        pass\n\n\nHTML_PAGE = \"\"\"\u003c!doctype html\u003e\n\u003chtml lang=\"es\"\u003e\n\u003chead\u003e\n\u003cmeta charset=\"utf-8\"/\u003e\n\u003cmeta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/\u003e\n\u003ctitle\u003eNubeMex AI Studio ? Workspace\u003c/title\u003e\n\u003cstyle\u003e\n  * { box-sizing: border-box; }\n  body { margin: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background: #0b0f19; color: #ececec; }\n  .hidden { display: none !important; }\n  button { cursor: pointer; font-family: inherit; }\n\n  /* ================= VISTA 1: LOGIN / REGISTRO ================= */\n  .auth-bg {\n    min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;\n    background: radial-gradient(circle at 20% 20%, #1e1b4b 0%, #090d16 60%);\n  }\n  .auth-card {\n    width: 100%; max-width: 440px; background: #111827; border: 1px solid #263147;\n    border-radius: 18px; padding: 28px; box-shadow: 0 24px 60px rgba(0,0,0,0.55);\n  }\n  .brand-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }\n  .brand-head h1 { margin: 0; font-size: 20px; font-weight: 800; color: #fff; }\n  .brand-pill { background: #10a37f; color: #fff; font-size: 11px; font-weight: 700; padding: 3px 10px; border-radius: 999px; }\n  .auth-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; background: #090d16; padding: 4px; border-radius: 11px; margin-bottom: 18px; }\n  .auth-tab { text-align: center; padding: 9px; border-radius: 8px; font-size: 13px; font-weight: 700; color: #9ca3af; cursor: pointer; }\n  .auth-tab.active { background: #1f2937; color: #fff; }\n  .field-lbl { display: block; font-size: 12px; color: #9ca3af; font-weight: 600; margin-bottom: 4px; }\n  .auth-inp {\n    width: 100%; padding: 11px 13px; border-radius: 10px; border: 1px solid #374151;\n    background: #090d16; color: #f9fafb; font-size: 13.5px; margin-bottom: 12px;\n  }\n  .plan-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 4px 0 16px; }\n  .plan-opt {\n    border: 1px solid #374151; border-radius: 10px; padding: 10px 6px; text-align: center;\n    background: #090d16; cursor: pointer;\n  }\n  .plan-opt.active { border-color: #10a37f; background: rgba(16,163,127,0.14); }\n  .plan-opt strong { display: block; font-size: 13px; color: #fff; }\n  .plan-opt small { font-size: 11px; color: #9ca3af; }\n  .btn-primary {\n    width: 100%; padding: 11px; border: none; border-radius: 10px; background: #10a37f;\n    color: #fff; font-weight: 700; font-size: 14px;\n  }\n  .btn-primary:hover { background: #0e8f6f; }\n\n  /* ================= VISTA 2: HUB DE SERVICIOS ================= */\n  .hub-bg {\n    min-height: 100vh; padding: 32px 20px;\n    background: radial-gradient(circle at 80% 10%, #172554 0%, #090d16 55%);\n  }\n  .hub-container { max-width: 960px; margin: 0 auto; }\n  .hub-top {\n    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;\n    background: #111827; border: 1px solid #263147; border-radius: 14px; padding: 14px 20px; margin-bottom: 24px;\n  }\n  .hub-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }\n  @media(max-width: 760px){ .hub-cards { grid-template-columns: 1fr; } }\n  .hub-tile {\n    background: #111827; border: 1px solid #263147; border-radius: 18px; padding: 28px;\n    cursor: pointer; transition: transform .15s, border-color .2s;\n  }\n  .hub-tile:hover { transform: translateY(-3px); border-color: #38bdf8; }\n  .hub-tile h2 { margin: 10px 0 8px; font-size: 20px; }\n  .hub-tile p { margin: 0 0 18px; color: #9ca3af; font-size: 14px; line-height: 1.5; }\n  .plan-bar {\n    margin-top: 22px; background: #111827; border: 1px solid #263147; border-radius: 14px;\n    padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;\n  }\n  .mini-btn {\n    padding: 8px 13px; border-radius: 9px; border: 1px solid #374151; background: #1f2937;\n    color: #f3f4f6; font-size: 12.5px; font-weight: 600;\n  }\n  .mini-btn.green { background: #10a37f; border-color: #10a37f; color: #fff; }\n\n  /* ================= VISTA 3: ESTILO CHATGPT ================= */\n  .gpt-layout { display: flex; height: 100vh; width: 100vw; overflow: hidden; background: #212121; color: #ececec; }\n  .gpt-sidebar {\n    width: 265px; background: #171717; display: flex; flex-direction: column;\n    padding: 12px; border-right: 1px solid #2a2a2a; flex-shrink: 0;\n  }\n  @media(max-width: 780px){ .gpt-sidebar { display: none; } }\n  .gpt-new-btn {\n    display: flex; align-items: center; justify-content: space-between; width: 100%;\n    padding: 10px 12px; border-radius: 10px; border: 1px solid #333; background: transparent;\n    color: #ececec; font-size: 13.5px; font-weight: 600; margin-bottom: 14px;\n  }\n  .gpt-new-btn:hover { background: #262626; }\n  .gpt-sec-title { font-size: 11px; color: #8e8ea0; font-weight: 700; padding: 6px 10px; text-transform: uppercase; }\n  .gpt-history { flex: 1; overflow-y: auto; }\n  .gpt-chat-item {\n    padding: 9px 11px; border-radius: 8px; font-size: 13px; color: #d1d5db;\n    cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 2px;\n  }\n  .gpt-chat-item:hover, .gpt-chat-item.active { background: #262626; color: #fff; }\n  .gpt-side-foot { border-top: 1px solid #2a2a2a; padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }\n  .gpt-main { flex: 1; display: flex; flex-direction: column; height: 100vh; position: relative; }\n  .gpt-topbar {\n    height: 54px; padding: 0 20px; display: flex; align-items: center; justify-content: space-between;\n    border-bottom: 1px solid #2c2c2c;\n  }\n  .gpt-model-pill {\n    display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; color: #ececec;\n  }\n  .gpt-model-pill span { font-size: 12px; color: #9ca3af; font-weight: 500; }\n  .gpt-tools { display: flex; gap: 6px; flex-wrap: wrap; }\n  .gpt-tool-chip {\n    padding: 5px 11px; border-radius: 999px; font-size: 12px; border: 1px solid #3a3a3a;\n    background: #2a2a2a; color: #d1d5db; cursor: pointer;\n  }\n  .gpt-tool-chip.active { background: #10a37f; border-color: #10a37f; color: #fff; font-weight: 600; }\n  .gpt-scroll { flex: 1; overflow-y: auto; padding: 24px 16px 140px; }\n  .gpt-thread { max-width: 760px; margin: 0 auto; }\n  .gpt-empty { text-align: center; margin-top: 10vh; }\n  .gpt-empty h2 { font-size: 26px; font-weight: 700; margin-bottom: 8px; color: #fff; }\n  .gpt-empty p { color: #9ca3af; font-size: 14px; margin-bottom: 24px; }\n  .gpt-starters { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; max-width: 620px; margin: 0 auto; text-align: left; }\n  .gpt-starter-card {\n    border: 1px solid #383838; border-radius: 12px; padding: 12px 14px; background: #262626;\n    cursor: pointer; font-size: 13px; color: #d1d5db;\n  }\n  .gpt-starter-card:hover { background: #2f2f2f; }\n  .gpt-row-user { display: flex; justify-content: flex-end; margin-bottom: 22px; }\n  .gpt-bubble-user {\n    background: #2f2f2f; color: #ececec; padding: 12px 16px; border-radius: 18px;\n    max-width: 78%; font-size: 14.5px; line-height: 1.55; white-space: pre-wrap;\n  }\n  .gpt-row-ai { display: flex; gap: 14px; align-items: flex-start; margin-bottom: 24px; }\n  .gpt-avatar {\n    width: 30px; height: 30px; border-radius: 50%; background: #10a37f; color: #fff;\n    display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 13px; flex-shrink: 0; margin-top: 2px;\n  }\n  .gpt-text-ai { flex: 1; font-size: 14.5px; line-height: 1.65; color: #ececec; white-space: pre-wrap; }\n  .gpt-composer-wrap {\n    position: absolute; bottom: 0; left: 0; right: 0;\n    background: linear-gradient(transparent, #212121 28%); padding: 14px 16px 18px;\n  }\n  .gpt-composer {\n    max-width: 760px; margin: 0 auto; background: #2f2f2f; border: 1px solid #424242;\n    border-radius: 24px; padding: 8px 12px 8px 18px; display: flex; align-items: center; gap: 10px;\n    box-shadow: 0 8px 24px rgba(0,0,0,0.3);\n  }\n  .gpt-composer input {\n    flex: 1; background: transparent; border: none; color: #fff; font-size: 14.5px; outline: none;\n  }\n  .gpt-send-btn {\n    width: 34px; height: 34px; border-radius: 50%; border: none; background: #fff; color: #000;\n    font-weight: 900; font-size: 16px; display: flex; align-items: center; justify-content: center;\n  }\n  .gpt-send-btn:hover { background: #d1d5db; }\n  .gpt-foot-note { text-align: center; font-size: 11.5px; color: #8e8ea0; margin-top: 7px; }\n\n  /* ================= VISTA 4: ESTILO GMAIL ================= */\n  .gm-layout { display: flex; flex-direction: column; height: 100vh; width: 100vw; background: #f6f8fc; color: #202124; overflow: hidden; }\n  .gm-header {\n    height: 64px; padding: 8px 18px; display: flex; align-items: center; justify-content: space-between;\n    background: #f6f8fc; border-bottom: 1px solid #e0e4ec; gap: 16px;\n  }\n  .gm-brand { display: flex; align-items: center; gap: 10px; min-width: 210px; }\n  .gm-logo-box {\n    width: 34px; height: 34px; border-radius: 8px; background: linear-gradient(135deg, #ea4335, #fbbc05);\n    color: #fff; font-weight: 900; display: flex; align-items: center; justify-content: center; font-size: 18px;\n  }\n  .gm-brand-text { font-size: 19px; font-weight: 600; color: #3c4043; }\n  .gm-search {\n    flex: 1; max-width: 680px; background: #eaf1fb; border-radius: 24px; padding: 0 16px;\n    height: 44px; display: flex; align-items: center; gap: 10px;\n  }\n  .gm-search input {\n    flex: 1; border: none; background: transparent; outline: none; font-size: 14.5px; color: #202124;\n  }\n  .gm-user-actions { display: flex; align-items: center; gap: 8px; }\n  .gm-nav-btn {\n    padding: 7px 13px; border-radius: 18px; border: 1px solid #dadce0; background: #fff;\n    color: #3c4043; font-size: 12.5px; font-weight: 600;\n  }\n  .gm-nav-btn:hover { background: #f1f3f4; }\n  .gm-body { flex: 1; display: flex; overflow: hidden; }\n  .gm-sidebar { width: 240px; padding: 12px 12px 12px 8px; display: flex; flex-direction: column; flex-shrink: 0; }\n  @media(max-width: 760px){ .gm-sidebar { width: 170px; } }\n  .gm-compose-btn {\n    display: inline-flex; align-items: center; gap: 12px; background: #c2e7ff; color: #001d35;\n    border: none; border-radius: 16px; padding: 15px 22px; font-size: 14px; font-weight: 600;\n    box-shadow: 0 1px 3px rgba(0,0,0,0.12); margin: 4px 0 16px 6px; width: fit-content;\n  }\n  .gm-compose-btn:hover { box-shadow: 0 4px 10px rgba(0,0,0,0.18); background: #b3dffc; }\n  .gm-folder {\n    display: flex; justify-content: space-between; align-items: center; padding: 9px 16px 9px 20px;\n    border-radius: 0 20px 20px 0; font-size: 13.5px; color: #202124; cursor: pointer; margin-bottom: 2px;\n  }\n  .gm-folder:hover { background: #eaeef5; }\n  .gm-folder.active { background: #d3e3fd; font-weight: 700; color: #001d35; }\n  .gm-dir-box { margin-top: auto; padding: 12px; background: #fff; border-radius: 12px; border: 1px solid #e0e4ec; font-size: 12px; }\n  .gm-dir-title { font-weight: 700; color: #5f6368; margin-bottom: 6px; }\n  .gm-dir-item { padding: 4px 0; color: #3c4043; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n  .gm-dir-item:hover { color: #1a73e8; text-decoration: underline; }\n  .gm-main-pane {\n    flex: 1; background: #fff; border-radius: 16px; margin: 0 16px 16px 0;\n    border: 1px solid #e0e4ec; display: flex; flex-direction: column; overflow: hidden;\n  }\n  .gm-toolbar {\n    height: 46px; padding: 0 16px; border-bottom: 1px solid #f1f3f4;\n    display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: #5f6368;\n  }\n  .gm-list { flex: 1; overflow-y: auto; }\n  .gm-row {\n    display: grid; grid-template-columns: 210px 1fr 110px; align-items: center; gap: 12px;\n    padding: 11px 18px; border-bottom: 1px solid #f1f3f4; cursor: pointer; font-size: 13.5px;\n  }\n  .gm-row:hover { box-shadow: inset 1px 0 0 #dadce0, inset -1px 0 0 #dadce0, 0 1px 2px rgba(60,64,67,.15); background: #f8fafd; }\n  .gm-row-sender { font-weight: 700; color: #202124; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n  .gm-row-center { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #5f6368; }\n  .gm-row-subj { font-weight: 700; color: #202124; }\n  .gm-tag { background: #e8eaed; color: #3c4043; font-size: 11px; padding: 2px 7px; border-radius: 4px; margin-right: 6px; font-weight: 600; }\n  .gm-row-date { text-align: right; font-size: 12px; color: #5f6368; font-weight: 600; }\n  .gm-read-view { padding: 24px 28px; overflow-y: auto; flex: 1; }\n  .gm-read-subj { font-size: 22px; font-weight: 400; color: #202124; margin: 12px 0 18px; }\n  .gm-read-meta { display: flex; justify-content: space-between; align-items: center; padding-bottom: 14px; border-bottom: 1px solid #f1f3f4; margin-bottom: 18px; }\n  .gm-read-body { font-size: 14.5px; line-height: 1.65; color: #202124; white-space: pre-wrap; }\n\n  /* Modal flotante estilo Gmail */\n  .gm-compose-modal {\n    position: fixed; bottom: 0; right: 28px; width: 460px; max-width: calc(100vw - 32px);\n    background: #fff; border-radius: 12px 12px 0 0; box-shadow: 0 8px 30px rgba(0,0,0,0.28);\n    border: 1px solid #dadce0; z-index: 50; display: flex; flex-direction: column;\n  }\n  .gm-modal-head {\n    background: #f2f6fc; padding: 10px 16px; border-radius: 12px 12px 0 0;\n    display: flex; justify-content: space-between; align-items: center; font-size: 13.5px; font-weight: 700; color: #041e49;\n  }\n  .gm-modal-inp {\n    border: none; border-bottom: 1px solid #f1f3f4; padding: 10px 16px; font-size: 13.5px; outline: none; color: #202124;\n  }\n  .gm-modal-txt {\n    border: none; padding: 12px 16px; font-size: 13.5px; outline: none; resize: none; height: 190px; font-family: inherit; color: #202124;\n  }\n  .gm-modal-foot { padding: 10px 16px; display: flex; justify-content: space-between; align-items: center; border-top: 1px solid #f1f3f4; }\n  .gm-send-btn {\n    background: #0b57d0; color: #fff; border: none; border-radius: 18px; padding: 9px 22px; font-weight: 600; font-size: 13.5px;\n  }\n  .gm-send-btn:hover { background: #0842a0; }\n\n  .toast {\n    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);\n    background: #323232; color: #fff; padding: 10px 18px; border-radius: 8px;\n    font-size: 13px; z-index: 99; box-shadow: 0 6px 20px rgba(0,0,0,0.35);\n  }\n\u003c/style\u003e\n\u003c/head\u003e\n\u003cbody\u003e\n\n\u003cdiv id=\"toast\" class=\"toast hidden\"\u003e\u003c/div\u003e\n\n\u003c!-- ==================== VISTA 1: LOGIN / REGISTRO ==================== --\u003e\n\u003cdiv id=\"view-auth\" class=\"auth-bg\"\u003e\n  \u003cdiv class=\"auth-card\"\u003e\n    \u003cdiv class=\"brand-head\"\u003e\n      \u003ch1\u003eNubeMex AI Studio\u003c/h1\u003e\n      \u003cspan class=\"brand-pill\"\u003eK8s Cloud SaaS\u003c/span\u003e\n    \u003c/div\u003e\n    \u003cdiv class=\"auth-tabs\"\u003e\n      \u003cdiv class=\"auth-tab active\" id=\"tabLogin\" onclick=\"switchAuth('login')\"\u003eIniciar Sesion\u003c/div\u003e\n      \u003cdiv class=\"auth-tab\" id=\"tabReg\" onclick=\"switchAuth('register')\"\u003eCrear Cuenta\u003c/div\u003e\n    \u003c/div\u003e\n\n    \u003cdiv id=\"formLogin\"\u003e\n      \u003clabel class=\"field-lbl\"\u003eCorreo Corporativo\u003c/label\u003e\n      \u003cinput id=\"loginEmail\" class=\"auth-inp\" type=\"email\" placeholder=\"nombre@empresa.mx\"/\u003e\n      \u003clabel class=\"field-lbl\"\u003eContrasena\u003c/label\u003e\n      \u003cinput id=\"loginPass\" class=\"auth-inp\" type=\"password\" placeholder=\"????????\"/\u003e\n      \u003cbutton class=\"btn-primary\" onclick=\"doLogin()\"\u003eContinuar\u003c/button\u003e\n    \u003c/div\u003e\n\n    \u003cdiv id=\"formRegister\" class=\"hidden\"\u003e\n      \u003clabel class=\"field-lbl\"\u003eNombre Completo\u003c/label\u003e\n      \u003cinput id=\"regName\" class=\"auth-inp\" type=\"text\" placeholder=\"Ej. Carlos Mendoza\"/\u003e\n      \u003clabel class=\"field-lbl\"\u003eCorreo Corporativo (Guarda tus chats y buzon)\u003c/label\u003e\n      \u003cinput id=\"regEmail\" class=\"auth-inp\" type=\"email\" placeholder=\"carlos@nubemex.mx\"/\u003e\n      \u003clabel class=\"field-lbl\"\u003eEmpresa\u003c/label\u003e\n      \u003cinput id=\"regCompany\" class=\"auth-inp\" type=\"text\" placeholder=\"Ej. Transportes del Bajio\"/\u003e\n      \u003clabel class=\"field-lbl\"\u003eContrasena\u003c/label\u003e\n      \u003cinput id=\"regPass\" class=\"auth-inp\" type=\"password\" placeholder=\"Crea tu contrasena\"/\u003e\n      \u003clabel class=\"field-lbl\"\u003ePlan de Suscripcion\u003c/label\u003e\n      \u003cdiv class=\"plan-grid\"\u003e\n        \u003cdiv class=\"plan-opt active\" data-plan=\"Starter\" onclick=\"selectPlan(this)\"\u003e\u003cstrong\u003eStarter\u003c/strong\u003e\u003csmall\u003e5 cred ? Chat\u003c/small\u003e\u003c/div\u003e\n        \u003cdiv class=\"plan-opt\" data-plan=\"Pro\" onclick=\"selectPlan(this)\"\u003e\u003cstrong\u003ePro\u003c/strong\u003e\u003csmall\u003e15 cred ? +Mail\u003c/small\u003e\u003c/div\u003e\n        \u003cdiv class=\"plan-opt\" data-plan=\"Enterprise\" onclick=\"selectPlan(this)\"\u003e\u003cstrong\u003eEnterprise\u003c/strong\u003e\u003csmall\u003e50 cred ? Full\u003c/small\u003e\u003c/div\u003e\n      \u003c/div\u003e\n      \u003cbutton class=\"btn-primary\" onclick=\"doRegister()\"\u003eCrear Cuenta y Entrar\u003c/button\u003e\n    \u003c/div\u003e\n  \u003c/div\u003e\n\u003c/div\u003e\n\n\u003c!-- ==================== VISTA 2: SELECTOR DE SERVICIOS ==================== --\u003e\n\u003cdiv id=\"view-hub\" class=\"hub-bg hidden\"\u003e\n  \u003cdiv class=\"hub-container\"\u003e\n    \u003cdiv class=\"hub-top\"\u003e\n      \u003cdiv\u003e\n        \u003cstrong style=\"font-size:16px;\" id=\"hubWelcome\"\u003eHola\u003c/strong\u003e\n        \u003cdiv style=\"font-size:12.5px;color:#9ca3af;\" id=\"hubSub\"\u003e-\u003c/div\u003e\n      \u003c/div\u003e\n      \u003cdiv style=\"display:flex;gap:8px;align-items:center;flex-wrap:wrap;\"\u003e\n        \u003cspan style=\"background:#1f2937;padding:6px 12px;border-radius:999px;font-size:12px;\"\u003ePlan: \u003cstrong id=\"hubPlan\"\u003e-\u003c/strong\u003e\u003c/span\u003e\n        \u003cspan style=\"background:#1f2937;padding:6px 12px;border-radius:999px;font-size:12px;\"\u003eCreditos: \u003cstrong id=\"hubCredits\"\u003e0\u003c/strong\u003e\u003c/span\u003e\n        \u003cbutton class=\"mini-btn\" onclick=\"logout()\"\u003eSalir\u003c/button\u003e\n      \u003c/div\u003e\n    \u003c/div\u003e\n\n    \u003cdiv class=\"hub-cards\"\u003e\n      \u003cdiv class=\"hub-tile\" onclick=\"openGPT()\"\u003e\n        \u003cdiv style=\"font-size:32px;\"\u003e\u0026#10024;\u003c/div\u003e\n        \u003ch2\u003eNubeMex GPT (Ollama AI)\u003c/h2\u003e\n        \u003cp\u003eInterfaz conversacional estilo ChatGPT conectada a \u003cstrong\u003e\"\"\" + OLLAMA_MODEL + \"\"\"\u003c/strong\u003e. Valida tus creditos y nivel de plan, y guarda tus hilos de conversacion vinculados a tu correo en PostgreSQL.\u003c/p\u003e\n        \u003cbutton class=\"btn-primary\" style=\"width:auto;padding:10px 20px;\"\u003eAbrir Chat IA \u0026rarr;\u003c/button\u003e\n      \u003c/div\u003e\n\n      \u003cdiv class=\"hub-tile\" onclick=\"openGmail()\"\u003e\n        \u003cdiv style=\"font-size:32px;\"\u003e\u0026#9993;\u003c/div\u003e\n        \u003ch2\u003eNubeMex Mail (Buzon Interno)\u003c/h2\u003e\n        \u003cp\u003eCliente de correo estilo Gmail dentro del cluster. Consulta tu bandeja de entrada, enviados, alertas de suscripcion y borradores despachados por la IA.\u003c/p\u003e\n        \u003cbutton class=\"mini-btn\" style=\"padding:10px 20px;font-size:14px;\"\u003eAbrir Correo \u0026rarr;\u003c/button\u003e\n      \u003c/div\u003e\n    \u003c/div\u003e\n\n    \u003cdiv class=\"plan-bar\"\u003e\n      \u003cspan style=\"font-size:13px;color:#9ca3af;\"\u003eCambiar o recargar suscripcion en vivo:\u003c/span\u003e\n      \u003cdiv style=\"display:flex;gap:8px;flex-wrap:wrap;\"\u003e\n        \u003cbutton class=\"mini-btn\" onclick=\"upgradePlan('Starter')\"\u003eStarter (5 cred)\u003c/button\u003e\n        \u003cbutton class=\"mini-btn\" onclick=\"upgradePlan('Pro')\"\u003ePro (15 cred)\u003c/button\u003e\n        \u003cbutton class=\"mini-btn green\" onclick=\"upgradePlan('Enterprise')\"\u003eEnterprise (50 cred)\u003c/button\u003e\n      \u003c/div\u003e\n    \u003c/div\u003e\n  \u003c/div\u003e\n\u003c/div\u003e\n\n\u003c!-- ==================== VISTA 3: INTERFAZ TIPO CHATGPT ==================== --\u003e\n\u003cdiv id=\"view-gpt\" class=\"gpt-layout hidden\"\u003e\n  \u003caside class=\"gpt-sidebar\"\u003e\n    \u003cbutton class=\"gpt-new-btn\" onclick=\"newGPTSession()\"\u003e\n      \u003cspan\u003e+ Nuevo chat\u003c/span\u003e\n      \u003cspan style=\"font-size:12px;color:#8e8ea0;\"\u003e\u0026#9998;\u003c/span\u003e\n    \u003c/button\u003e\n    \u003cdiv class=\"gpt-sec-title\"\u003eHistorial de tu cuenta\u003c/div\u003e\n    \u003cdiv class=\"gpt-history\" id=\"gptSessionList\"\u003e\u003c/div\u003e\n    \u003cdiv class=\"gpt-side-foot\"\u003e\n      \u003cdiv style=\"font-size:12px;color:#9ca3af;padding:4px 8px;\" id=\"gptSideUser\"\u003e-\u003c/div\u003e\n      \u003cbutton class=\"gpt-new-btn\" style=\"margin:0;\" onclick=\"openGmail()\"\u003e\u0026#9993; Ir a NubeMex Mail\u003c/button\u003e\n      \u003cbutton class=\"gpt-new-btn\" style=\"margin:0;\" onclick=\"showView('hub')\"\u003e\u0026larr; Cambiar Servicio / Plan\u003c/button\u003e\n    \u003c/div\u003e\n  \u003c/aside\u003e\n\n  \u003cmain class=\"gpt-main\"\u003e\n    \u003cdiv class=\"gpt-topbar\"\u003e\n      \u003cdiv class=\"gpt-model-pill\"\u003e\n        NubeMex GPT \u003cspan\u003e(\"\"\" + OLLAMA_MODEL + \"\"\" ? \u003cstrong id=\"gptTopCredits\"\u003e0\u003c/strong\u003e cred)\u003c/span\u003e\n      \u003c/div\u003e\n      \u003cdiv class=\"gpt-tools\"\u003e\n        \u003cdiv class=\"gpt-tool-chip active\" data-tool=\"chat\" onclick=\"setGPTTool(this)\"\u003eChat (Todos)\u003c/div\u003e\n        \u003cdiv class=\"gpt-tool-chip\" data-tool=\"email_gen\" onclick=\"setGPTTool(this)\"\u003eRedactor Correo (Pro+)\u003c/div\u003e\n        \u003cdiv class=\"gpt-tool-chip\" data-tool=\"exec_summary\" onclick=\"setGPTTool(this)\"\u003eResumen BI (Enterprise)\u003c/div\u003e\n        \u003cbutton class=\"mini-btn\" onclick=\"showView('hub')\"\u003eInicio\u003c/button\u003e\n      \u003c/div\u003e\n    \u003c/div\u003e\n\n    \u003cdiv class=\"gpt-scroll\" id=\"gptScrollArea\"\u003e\n      \u003cdiv class=\"gpt-thread\" id=\"gptThread\"\u003e\u003c/div\u003e\n    \u003c/div\u003e\n\n    \u003cdiv class=\"gpt-composer-wrap\"\u003e\n      \u003cform class=\"gpt-composer\" onsubmit=\"sendGPTMessage(event)\"\u003e\n        \u003cinput id=\"gptInput\" type=\"text\" placeholder=\"Envia un mensaje a NubeMex GPT...\" autocomplete=\"off\" required/\u003e\n        \u003cbutton type=\"submit\" class=\"gpt-send-btn\" title=\"Enviar\"\u003e\u0026uarr;\u003c/button\u003e\n      \u003c/form\u003e\n      \u003cdiv class=\"gpt-foot-note\"\u003ePlan \u003cstrong id=\"gptFootPlan\"\u003e-\u003c/strong\u003e ? Cada consulta consume 1 credito y se guarda en PostgreSQL bajo \u003cspan id=\"gptFootEmail\"\u003e-\u003c/span\u003e.\u003c/div\u003e\n    \u003c/div\u003e\n  \u003c/main\u003e\n\u003c/div\u003e\n\n\u003c!-- ==================== VISTA 4: INTERFAZ TIPO GMAIL ==================== --\u003e\n\u003cdiv id=\"view-gmail\" class=\"gm-layout hidden\"\u003e\n  \u003cheader class=\"gm-header\"\u003e\n    \u003cdiv class=\"gm-brand\"\u003e\n      \u003cdiv class=\"gm-logo-box\"\u003eM\u003c/div\u003e\n      \u003cdiv class=\"gm-brand-text\"\u003eNubeMex Mail\u003c/div\u003e\n    \u003c/div\u003e\n    \u003cdiv class=\"gm-search\"\u003e\n      \u003cspan\u003e\u0026#128269;\u003c/span\u003e\n      \u003cinput id=\"gmSearchInput\" type=\"text\" placeholder=\"Buscar en el correo...\" oninput=\"renderGmailList()\"/\u003e\n    \u003c/div\u003e\n    \u003cdiv class=\"gm-user-actions\"\u003e\n      \u003cspan style=\"font-size:12.5px;color:#5f6368;font-weight:600;\" id=\"gmUserBadge\"\u003e-\u003c/span\u003e\n      \u003cbutton class=\"gm-nav-btn\" onclick=\"openGPT()\"\u003eAbrir Chat IA\u003c/button\u003e\n      \u003cbutton class=\"gm-nav-btn\" onclick=\"showView('hub')\"\u003eInicio\u003c/button\u003e\n    \u003c/div\u003e\n  \u003c/header\u003e\n\n  \u003cdiv class=\"gm-body\"\u003e\n    \u003caside class=\"gm-sidebar\"\u003e\n      \u003cbutton class=\"gm-compose-btn\" onclick=\"openComposeModal()\"\u003e\u0026#9998; Redactar\u003c/button\u003e\n      \u003cdiv class=\"gm-folder active\" id=\"fld-inbox\" onclick=\"setGmailFolder('inbox')\"\u003e\n        \u003cspan\u003e\u0026#128229; Recibidos\u003c/span\u003e\n        \u003cspan id=\"cnt-inbox\"\u003e0\u003c/span\u003e\n      \u003c/div\u003e\n      \u003cdiv class=\"gm-folder\" id=\"fld-sent\" onclick=\"setGmailFolder('sent')\"\u003e\n        \u003cspan\u003e\u0026#128228; Enviados\u003c/span\u003e\n        \u003cspan id=\"cnt-sent\"\u003e0\u003c/span\u003e\n      \u003c/div\u003e\n      \u003cdiv class=\"gm-folder\" id=\"fld-ia\" onclick=\"setGmailFolder('ia')\"\u003e\n        \u003cspan\u003e\u0026#10024; Borradores IA\u003c/span\u003e\n        \u003cspan id=\"cnt-ia\"\u003e0\u003c/span\u003e\n      \u003c/div\u003e\n\n      \u003cdiv class=\"gm-dir-box\"\u003e\n        \u003cdiv class=\"gm-dir-title\"\u003eContactos en el Cluster\u003c/div\u003e\n        \u003cdiv id=\"gmDirectory\"\u003e\u003c/div\u003e\n      \u003c/div\u003e\n    \u003c/aside\u003e\n\n    \u003csection class=\"gm-main-pane\"\u003e\n      \u003cdiv class=\"gm-toolbar\"\u003e\n        \u003cdiv\u003e\n          \u003cstrong id=\"gmFolderTitle\" style=\"color:#202124;\"\u003eRecibidos\u003c/strong\u003e\n          \u003cspan style=\"margin-left:10px;font-size:12px;\"\u003eBuzon interno PostgreSQL\u003c/span\u003e\n        \u003c/div\u003e\n        \u003cbutton class=\"gm-nav-btn\" onclick=\"loadGmailData()\"\u003e\u0026#8635; Actualizar\u003c/button\u003e\n      \u003c/div\u003e\n\n      \u003cdiv class=\"gm-list\" id=\"gmListView\"\u003e\u003c/div\u003e\n      \u003cdiv class=\"gm-read-view hidden\" id=\"gmReadView\"\u003e\u003c/div\u003e\n    \u003c/section\u003e\n  \u003c/div\u003e\n\n  \u003c!-- Ventana flotante Redactar estilo Gmail --\u003e\n  \u003cdiv id=\"gmComposeModal\" class=\"gm-compose-modal hidden\"\u003e\n    \u003cdiv class=\"gm-modal-head\"\u003e\n      \u003cspan\u003eMensaje nuevo\u003c/span\u003e\n      \u003cspan style=\"cursor:pointer;font-size:16px;\" onclick=\"closeComposeModal()\"\u003e\u0026times;\u003c/span\u003e\n    \u003c/div\u003e\n    \u003cinput id=\"gmTo\" class=\"gm-modal-inp\" type=\"email\" placeholder=\"Para\"/\u003e\n    \u003cinput id=\"gmSubj\" class=\"gm-modal-inp\" type=\"text\" placeholder=\"Asunto\"/\u003e\n    \u003ctextarea id=\"gmBody\" class=\"gm-modal-txt\" placeholder=\"Escribe tu mensaje...\"\u003e\u003c/textarea\u003e\n    \u003cdiv class=\"gm-modal-foot\"\u003e\n      \u003cbutton class=\"gm-send-btn\" onclick=\"sendGmail()\"\u003eEnviar\u003c/button\u003e\n      \u003cspan style=\"font-size:12px;color:#5f6368;cursor:pointer;\" onclick=\"closeComposeModal()\"\u003eDescartar\u003c/span\u003e\n    \u003c/div\u003e\n  \u003c/div\u003e\n\u003c/div\u003e\n\n\u003cscript\u003e\nlet currentUser = null;\nlet regPlan = 'Starter';\nlet activeTool = 'chat';\nlet currentSessionId = 'ses_' + Date.now();\nlet currentSessionTitle = 'Nuevo chat';\nlet allMessages = [];\nlet gmailData = { inbox: [], sent: [], directory: [] };\nlet gmailFolder = 'inbox';\n\nconst esc = s =\u003e String(s ?? '').replace(/[\u0026\u003c\u003e\"']/g, c =\u003e ({'\u0026':'\u0026amp;','\u003c':'\u0026lt;','\u003e':'\u0026gt;','\"':'\u0026quot;',\"'\":'\u0026#39;'}[c]));\n\nfunction showToast(msg) {\n  const t = document.getElementById('toast');\n  t.textContent = msg;\n  t.classList.remove('hidden');\n  setTimeout(() =\u003e t.classList.add('hidden'), 4200);\n}\n\nfunction showView(v) {\n  ['auth', 'hub', 'gpt', 'gmail'].forEach(id =\u003e document.getElementById('view-' + id).classList.add('hidden'));\n  document.getElementById('view-' + v).classList.remove('hidden');\n}\n\nfunction syncUserHeaders() {\n  if (!currentUser) return;\n  document.getElementById('hubWelcome').textContent = `Bienvenido, ${currentUser.full_name}`;\n  document.getElementById('hubSub').textContent = `${currentUser.email} ? ${currentUser.company}`;\n  document.getElementById('hubPlan').textContent = currentUser.plan;\n  document.getElementById('hubCredits').textContent = currentUser.credits;\n\n  document.getElementById('gptSideUser').textContent = `${currentUser.full_name} (${currentUser.plan})`;\n  document.getElementById('gptTopCredits').textContent = currentUser.credits;\n  document.getElementById('gptFootPlan').textContent = currentUser.plan;\n  document.getElementById('gptFootEmail').textContent = currentUser.email;\n\n  document.getElementById('gmUserBadge').textContent = currentUser.email;\n}\n\n/* AUTH */\nfunction switchAuth(mode) {\n  document.getElementById('tabLogin').classList.toggle('active', mode === 'login');\n  document.getElementById('tabReg').classList.toggle('active', mode === 'register');\n  document.getElementById('formLogin').classList.toggle('hidden', mode !== 'login');\n  document.getElementById('formRegister').classList.toggle('hidden', mode !== 'register');\n}\n\nfunction selectPlan(el) {\n  document.querySelectorAll('.plan-opt').forEach(x =\u003e x.classList.remove('active'));\n  el.classList.add('active');\n  regPlan = el.dataset.plan;\n}\n\nasync function doRegister() {\n  const payload = {\n    full_name: document.getElementById('regName').value.trim(),\n    email: document.getElementById('regEmail').value.trim(),\n    company: document.getElementById('regCompany').value.trim(),\n    password: document.getElementById('regPass').value,\n    plan: regPlan\n  };\n  const r = await fetch('/api/register', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});\n  const out = await r.json();\n  if (!r.ok) { showToast(out.error || 'Error al crear cuenta'); return; }\n  currentUser = out.user;\n  syncUserHeaders();\n  showView('hub');\n  showToast('Cuenta creada. Correo de bienvenida enviado a tu buzon.');\n}\n\nasync function doLogin() {\n  const payload = {\n    email: document.getElementById('loginEmail').value.trim(),\n    password: document.getElementById('loginPass').value\n  };\n  const r = await fetch('/api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});\n  const out = await r.json();\n  if (!r.ok) { showToast(out.error || 'Credenciales incorrectas'); return; }\n  currentUser = out.user;\n  syncUserHeaders();\n  showView('hub');\n}\n\nfunction logout() {\n  currentUser = null;\n  showView('auth');\n}\n\nasync function upgradePlan(newPlan) {\n  const r = await fetch('/api/plan', {\n    method:'POST', headers:{'Content-Type':'application/json'},\n    body:JSON.stringify({email: currentUser.email, plan: newPlan})\n  });\n  const out = await r.json();\n  if (r.ok) {\n    currentUser = out.user;\n    syncUserHeaders();\n    showToast(`Plan actualizado a ${newPlan} (${currentUser.credits} creditos).`);\n  }\n}\n\n/* ==================== CHATGPT LOGIC ==================== */\nasync function openGPT() {\n  showView('gpt');\n  await fetchGPTData(true);\n}\n\nfunction newGPTSession() {\n  currentSessionId = 'ses_' + Date.now();\n  currentSessionTitle = 'Nuevo chat';\n  renderGPTSidebar();\n  renderGPTThread();\n}\n\nfunction selectGPTSession(sid, title) {\n  currentSessionId = sid;\n  currentSessionTitle = title;\n  renderGPTSidebar();\n  renderGPTThread();\n}\n\nfunction setGPTTool(el) {\n  document.querySelectorAll('.gpt-tool-chip').forEach(x =\u003e x.classList.remove('active'));\n  el.classList.add('active');\n  activeTool = el.dataset.tool;\n}\n\nasync function fetchGPTData(pickLatest = false) {\n  const r = await fetch('/api/ai/history?email=' + encodeURIComponent(currentUser.email));\n  const out = await r.json();\n  if (out.user) { currentUser = out.user; syncUserHeaders(); }\n  allMessages = out.messages || [];\n  if (pickLatest \u0026\u0026 allMessages.length \u003e 0) {\n    const last = allMessages[allMessages.length - 1];\n    currentSessionId = last.session_id;\n    currentSessionTitle = last.session_title;\n  }\n  renderGPTSidebar();\n  renderGPTThread();\n}\n\nfunction renderGPTSidebar() {\n  const map = new Map();\n  allMessages.forEach(m =\u003e {\n    if (!map.has(m.session_id)) map.set(m.session_id, m.session_title || 'Conversacion');\n  });\n  if (!map.has(currentSessionId)) {\n    map.set(currentSessionId, currentSessionTitle);\n  }\n  const items = Array.from(map.entries()).reverse();\n  document.getElementById('gptSessionList').innerHTML = items.map(([sid, title]) =\u003e\n    `\u003cdiv class=\"gpt-chat-item ${sid === currentSessionId ? 'active' : ''}\" onclick=\"selectGPTSession('${esc(sid)}', '${esc(title)}')\"\u003e${esc(title)}\u003c/div\u003e`\n  ).join('');\n}\n\nfunction renderGPTThread() {\n  const msgs = allMessages.filter(m =\u003e m.session_id === currentSessionId);\n  const container = document.getElementById('gptThread');\n  if (msgs.length === 0) {\n    container.innerHTML = `\n      \u003cdiv class=\"gpt-empty\"\u003e\n        \u003ch2\u003e?En que puedo ayudarte hoy?\u003c/h2\u003e\n        \u003cp\u003eSesiones guardadas en PostgreSQL para \u003cstrong\u003e${esc(currentUser.email)}\u003c/strong\u003e ? Plan \u003cstrong\u003e${esc(currentUser.plan)}\u003c/strong\u003e\u003c/p\u003e\n        \u003cdiv class=\"gpt-starters\"\u003e\n          \u003cdiv class=\"gpt-starter-card\" onclick=\"quickPrompt('Resume las ventajas de desplegar microservicios en Kubernetes')\"\u003e\u003cstrong\u003eArquitectura Cloud\u003c/strong\u003e\u003cbr\u003eVentajas de microservicios en Kubernetes\u003c/div\u003e\n          \u003cdiv class=\"gpt-starter-card\" onclick=\"quickPrompt('Redacta un correo formal proponiendo una reunion de seguimiento')\"\u003e\u003cstrong\u003eCorreo Corporativo\u003c/strong\u003e\u003cbr\u003ePropuesta de reunion de seguimiento\u003c/div\u003e\n        \u003c/div\u003e\n      \u003c/div\u003e`;\n    return;\n  }\n  container.innerHTML = msgs.map(m =\u003e {\n    if (m.role === 'user') {\n      return `\u003cdiv class=\"gpt-row-user\"\u003e\u003cdiv class=\"gpt-bubble-user\"\u003e${esc(m.content)}\u003c/div\u003e\u003c/div\u003e`;\n    }\n    return `\u003cdiv class=\"gpt-row-ai\"\u003e\u003cdiv class=\"gpt-avatar\"\u003eAI\u003c/div\u003e\u003cdiv class=\"gpt-text-ai\"\u003e${esc(m.content)}\u003c/div\u003e\u003c/div\u003e`;\n  }).join('');\n  const sc = document.getElementById('gptScrollArea');\n  sc.scrollTop = sc.scrollHeight;\n}\n\nfunction quickPrompt(txt) {\n  document.getElementById('gptInput').value = txt;\n}\n\nasync function sendGPTMessage(e) {\n  e.preventDefault();\n  const inp = document.getElementById('gptInput');\n  const prompt = inp.value.trim();\n  if (!prompt) return;\n  if (currentSessionTitle === 'Nuevo chat') {\n    currentSessionTitle = prompt.slice(0, 34);\n  }\n  inp.value = '';\n  allMessages.push({session_id: currentSessionId, session_title: currentSessionTitle, tool: activeTool, role: 'user', content: prompt});\n  renderGPTSidebar();\n  renderGPTThread();\n\n  const container = document.getElementById('gptThread');\n  const thinking = document.createElement('div');\n  thinking.className = 'gpt-row-ai';\n  thinking.innerHTML = `\u003cdiv class=\"gpt-avatar\"\u003eAI\u003c/div\u003e\u003cdiv class=\"gpt-text-ai\" style=\"color:#9ca3af;\"\u003eGenerando respuesta con ${esc('\"\"\" + OLLAMA_MODEL + \"\"\"')}...\u003c/div\u003e`;\n  container.appendChild(thinking);\n  document.getElementById('gptScrollArea').scrollTop = document.getElementById('gptScrollArea').scrollHeight;\n\n  const r = await fetch('/api/ai/chat', {\n    method:'POST', headers:{'Content-Type':'application/json'},\n    body:JSON.stringify({\n      email: currentUser.email,\n      session_id: currentSessionId,\n      session_title: currentSessionTitle,\n      tool: activeTool,\n      prompt\n    })\n  });\n  const out = await r.json();\n  if (!r.ok) {\n    allMessages.pop();\n    renderGPTThread();\n    showToast(out.error || 'No se pudo completar la consulta');\n    return;\n  }\n  currentUser = out.user;\n  syncUserHeaders();\n  await fetchGPTData(false);\n}\n\n/* ==================== GMAIL LOGIC ==================== */\nasync function openGmail() {\n  showView('gmail');\n  await loadGmailData();\n}\n\nasync function loadGmailData() {\n  const r = await fetch('/api/mail/inbox?email=' + encodeURIComponent(currentUser.email));\n  const out = await r.json();\n  gmailData = out;\n  document.getElementById('cnt-inbox').textContent = out.inbox.length;\n  document.getElementById('cnt-sent').textContent = out.sent.length;\n  const iaMails = out.inbox.filter(m =\u003e m.tag === 'ia_mail');\n  document.getElementById('cnt-ia').textContent = iaMails.length;\n\n  document.getElementById('gmDirectory').innerHTML = (out.directory || []).map(u =\u003e\n    `\u003cdiv class=\"gm-dir-item\" onclick=\"composeTo('${esc(u.email)}')\" title=\"Clic para escribirle\"\u003e${esc(u.full_name)} (${esc(u.email)})\u003c/div\u003e`\n  ).join('');\n  renderGmailList();\n}\n\nfunction setGmailFolder(folder) {\n  gmailFolder = folder;\n  ['inbox', 'sent', 'ia'].forEach(f =\u003e document.getElementById('fld-' + f).classList.toggle('active', f === folder));\n  const titles = { inbox: 'Recibidos', sent: 'Enviados', ia: 'Borradores generados por IA' };\n  document.getElementById('gmFolderTitle').textContent = titles[folder];\n  document.getElementById('gmReadView').classList.add('hidden');\n  document.getElementById('gmListView').classList.remove('hidden');\n  renderGmailList();\n}\n\nfunction renderGmailList() {\n  const q = (document.getElementById('gmSearchInput').value || '').toLowerCase().trim();\n  let list = gmailFolder === 'sent' ? gmailData.sent : gmailData.inbox;\n  if (gmailFolder === 'ia') {\n    list = gmailData.inbox.filter(m =\u003e m.tag === 'ia_mail');\n  }\n  if (q) {\n    list = list.filter(m =\u003e\n      (m.sender_email || '').toLowerCase().includes(q) ||\n      (m.recipient_email || '').toLowerCase().includes(q) ||\n      (m.subject || '').toLowerCase().includes(q) ||\n      (m.body || '').toLowerCase().includes(q)\n    );\n  }\n  const el = document.getElementById('gmListView');\n  if (!list || list.length === 0) {\n    el.innerHTML = `\u003cdiv style=\"padding:40px;text-align:center;color:#5f6368;font-size:14px;\"\u003eNo hay mensajes en esta carpeta.\u003c/div\u003e`;\n    return;\n  }\n  el.innerHTML = list.map((m, idx) =\u003e {\n    const who = gmailFolder === 'sent' ? ('Para: ' + m.recipient_email) : m.sender_email;\n    const snippet = (m.body || '').replace(/\\\\n/g, ' ').slice(0, 75);\n    return `\n      \u003cdiv class=\"gm-row\" onclick=\"openMailDetail(${idx})\"\u003e\n        \u003cdiv class=\"gm-row-sender\"\u003e${esc(who)}\u003c/div\u003e\n        \u003cdiv class=\"gm-row-center\"\u003e\n          \u003cspan class=\"gm-tag\"\u003e${esc(m.tag)}\u003c/span\u003e\n          \u003cspan class=\"gm-row-subj\"\u003e${esc(m.subject)}\u003c/span\u003e ? ${esc(snippet)}\n        \u003c/div\u003e\n        \u003cdiv class=\"gm-row-date\"\u003e${esc(m.created_at)}\u003c/div\u003e\n      \u003c/div\u003e`;\n  }).join('');\n  window._currentMailList = list;\n}\n\nfunction openMailDetail(idx) {\n  const m = (window._currentMailList || [])[idx];\n  if (!m) return;\n  document.getElementById('gmListView').classList.add('hidden');\n  const rv = document.getElementById('gmReadView');\n  rv.classList.remove('hidden');\n  rv.innerHTML = `\n    \u003cbutton class=\"gm-nav-btn\" onclick=\"setGmailFolder('${gmailFolder}')\"\u003e\u0026larr; Volver a la lista\u003c/button\u003e\n    \u003cdiv class=\"gm-read-subj\"\u003e${esc(m.subject)} \u003cspan class=\"gm-tag\"\u003e${esc(m.tag)}\u003c/span\u003e\u003c/div\u003e\n    \u003cdiv class=\"gm-read-meta\"\u003e\n      \u003cdiv\u003e\n        \u003cstrong\u003eDe:\u003c/strong\u003e ${esc(m.sender_email)}\u003cbr\u003e\n        \u003cspan style=\"font-size:12.5px;color:#5f6368;\"\u003e\u003cstrong\u003ePara:\u003c/strong\u003e ${esc(m.recipient_email)}\u003c/span\u003e\n      \u003c/div\u003e\n      \u003cdiv style=\"font-size:12.5px;color:#5f6368;\"\u003e${esc(m.created_at)}\u003c/div\u003e\n    \u003c/div\u003e\n    \u003cdiv class=\"gm-read-body\"\u003e${esc(m.body)}\u003c/div\u003e\n    \u003cdiv style=\"margin-top:24px;\"\u003e\n      \u003cbutton class=\"gm-nav-btn\" onclick=\"replyToMail('${esc(m.sender_email)}', '${esc(m.subject)}')\"\u003e\u0026#8617; Responder\u003c/button\u003e\n    \u003c/div\u003e\n  `;\n}\n\nfunction openComposeModal() {\n  document.getElementById('gmComposeModal').classList.remove('hidden');\n}\n\nfunction closeComposeModal() {\n  document.getElementById('gmComposeModal').classList.add('hidden');\n}\n\nfunction composeTo(email) {\n  openComposeModal();\n  document.getElementById('gmTo').value = email;\n}\n\nfunction replyToMail(sender, subj) {\n  openComposeModal();\n  document.getElementById('gmTo').value = sender;\n  document.getElementById('gmSubj').value = subj.startsWith('Re:') ? subj : ('Re: ' + subj);\n}\n\nasync function sendGmail() {\n  const payload = {\n    sender: currentUser.email,\n    recipient: document.getElementById('gmTo').value.trim(),\n    subject: document.getElementById('gmSubj').value.trim(),\n    body: document.getElementById('gmBody').value.trim()\n  };\n  const r = await fetch('/api/mail/send', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});\n  const out = await r.json();\n  if (!r.ok) { showToast(out.error || 'Error al enviar'); return; }\n  document.getElementById('gmTo').value = '';\n  document.getElementById('gmSubj').value = '';\n  document.getElementById('gmBody').value = '';\n  closeComposeModal();\n  showToast('Mensaje enviado.');\n  await loadGmailData();\n}\n\u003c/script\u003e\n\u003c/body\u003e\n\u003c/html\u003e\n\"\"\"\n\n\nclass Handler(BaseHTTPRequestHandler):\n    def _send_json(self, code: int, payload: dict):\n        raw = json.dumps(payload, default=str).encode(\"utf-8\")\n        self.send_response(code)\n        self.send_header(\"Content-Type\", \"application/json; charset=utf-8\")\n        self.send_header(\"Content-Length\", str(len(raw)))\n        self.end_headers()\n        self.wfile.write(raw)\n\n    def do_GET(self):\n        parsed = urlparse(self.path)\n        if parsed.path == \"/api/ai/history\":\n            email = \"\"\n            for part in parsed.query.split(\"\u0026\"):\n                if part.startswith(\"email=\"):\n                    email = unquote(part.split(\"=\", 1)[1]).lower().strip()\n            with get_db() as conn:\n                with conn.cursor() as cur:\n                    cur.execute(\"SELECT email, full_name, company, plan, credits FROM saas_accounts WHERE email = %s\", (email,))\n                    u = cur.fetchone()\n                    cur.execute(\n                        \"SELECT session_id, session_title, tool, role, content FROM saas_messages WHERE email = %s ORDER BY id ASC LIMIT 120\",\n                        (email,),\n                    )\n                    msgs = [\n                        {\"session_id\": r[0], \"session_title\": r[1], \"tool\": r[2], \"role\": r[3], \"content\": r[4]}\n                        for r in cur.fetchall()\n                    ]\n            user_obj = {\"email\": u[0], \"full_name\": u[1], \"company\": u[2], \"plan\": u[3], \"credits\": u[4]} if u else None\n            self._send_json(200, {\"user\": user_obj, \"messages\": msgs})\n            return\n\n        if parsed.path == \"/api/mail/inbox\":\n            email = \"\"\n            for part in parsed.query.split(\"\u0026\"):\n                if part.startswith(\"email=\"):\n                    email = unquote(part.split(\"=\", 1)[1]).lower().strip()\n            with get_db() as conn:\n                with conn.cursor() as cur:\n                    cur.execute(\n                        \"SELECT sender_email, recipient_email, subject, body, tag, to_char(created_at, 'HH24:MI ? DD/MM') FROM saas_emails WHERE recipient_email = %s ORDER BY id DESC LIMIT 40\",\n                        (email,),\n                    )\n                    inbox = [\n                        {\"sender_email\": r[0], \"recipient_email\": r[1], \"subject\": r[2], \"body\": r[3], \"tag\": r[4], \"created_at\": r[5]}\n                        for r in cur.fetchall()\n                    ]\n                    cur.execute(\n                        \"SELECT sender_email, recipient_email, subject, body, tag, to_char(created_at, 'HH24:MI ? DD/MM') FROM saas_emails WHERE sender_email = %s ORDER BY id DESC LIMIT 40\",\n                        (email,),\n                    )\n                    sent = [\n                        {\"sender_email\": r[0], \"recipient_email\": r[1], \"subject\": r[2], \"body\": r[3], \"tag\": r[4], \"created_at\": r[5]}\n                        for r in cur.fetchall()\n                    ]\n                    cur.execute(\"SELECT full_name, email, company, plan FROM saas_accounts ORDER BY created_at DESC LIMIT 20\")\n                    directory = [{\"full_name\": r[0], \"email\": r[1], \"company\": r[2], \"plan\": r[3]} for r in cur.fetchall()]\n            self._send_json(200, {\"inbox\": inbox, \"sent\": sent, \"directory\": directory})\n            return\n\n        raw = HTML_PAGE.encode(\"utf-8\")\n        self.send_response(200)\n        self.send_header(\"Content-Type\", \"text/html; charset=utf-8\")\n        self.send_header(\"Content-Length\", str(len(raw)))\n        self.end_headers()\n        self.wfile.write(raw)\n\n    def do_POST(self):\n        path = urlparse(self.path).path\n        length = int(self.headers.get(\"Content-Length\", \"0\"))\n        body = json.loads(self.rfile.read(length) or b\"{}\")\n\n        if path == \"/api/register\":\n            full_name = (body.get(\"full_name\") or \"\").strip()\n            email = (body.get(\"email\") or \"\").lower().strip()\n            company = (body.get(\"company\") or \"Empresa Demo\").strip()\n            password = (body.get(\"password\") or \"\").strip()\n            plan = body.get(\"plan\") if body.get(\"plan\") in PLANS else \"Starter\"\n            if not full_name or not email or \"@\" not in email or not password:\n                self._send_json(400, {\"error\": \"Completa nombre, correo valido y contrasena.\"})\n                return\n            credits = PLANS[plan][\"credits\"]\n            try:\n                with get_db() as conn:\n                    with conn.cursor() as cur:\n                        cur.execute(\"SELECT 1 FROM saas_accounts WHERE email = %s\", (email,))\n                        if cur.fetchone():\n                            self._send_json(409, {\"error\": \"Ese correo ya esta registrado. Usa Iniciar Sesion.\"})\n                            return\n                        cur.execute(\n                            \"INSERT INTO saas_accounts (email, full_name, password, company, plan, credits) VALUES (%s, %s, %s, %s, %s, %s)\",\n                            (email, full_name, password, company, plan, credits),\n                        )\n                    conn.commit()\n                store_internal_email(\n                    \"equipo@nubemex-ai.local\",\n                    email,\n                    f\"Bienvenido a NubeMex AI Studio ? Plan {plan}\",\n                    f\"Hola {full_name} ({company}),\\n\\nTu cuenta ({email}) quedo activa en PostgreSQL con el plan {plan} ({credits} creditos disponibles).\\n\\nYa puedes alternar entre NubeMex GPT y NubeMex Mail desde tu panel.\",\n                    \"bienvenida\",\n                )\n                self._send_json(200, {\"user\": {\"email\": email, \"full_name\": full_name, \"company\": company, \"plan\": plan, \"credits\": credits}})\n            except Exception as exc:\n                self._send_json(500, {\"error\": str(exc)})\n            return\n\n        if path == \"/api/login\":\n            email = (body.get(\"email\") or \"\").lower().strip()\n            password = (body.get(\"password\") or \"\").strip()\n            with get_db() as conn:\n                with conn.cursor() as cur:\n                    cur.execute(\"SELECT email, full_name, company, plan, credits, password FROM saas_accounts WHERE email = %s\", (email,))\n                    row = cur.fetchone()\n            if not row or row[5] != password:\n                self._send_json(401, {\"error\": \"Correo o contrasena incorrectos.\"})\n                return\n            self._send_json(200, {\"user\": {\"email\": row[0], \"full_name\": row[1], \"company\": row[2], \"plan\": row[3], \"credits\": row[4]}})\n            return\n\n        if path == \"/api/plan\":\n            email = (body.get(\"email\") or \"\").lower().strip()\n            plan = body.get(\"plan\") if body.get(\"plan\") in PLANS else \"Starter\"\n            credits = PLANS[plan][\"credits\"]\n            with get_db() as conn:\n                with conn.cursor() as cur:\n                    cur.execute(\n                        \"UPDATE saas_accounts SET plan = %s, credits = %s WHERE email = %s RETURNING email, full_name, company, plan, credits\",\n                        (plan, credits, email),\n                    )\n                    row = cur.fetchone()\n                conn.commit()\n            if not row:\n                self._send_json(404, {\"error\": \"Cuenta no encontrada\"})\n                return\n            store_internal_email(\n                \"suscripciones@nubemex-ai.local\",\n                email,\n                f\"Cambio de Suscripcion: Plan {plan}\",\n                f\"Hola {row[1]},\\n\\nTu plan ahora es {plan} con {credits} creditos disponibles.\",\n                \"suscripcion\",\n            )\n            self._send_json(200, {\"user\": {\"email\": row[0], \"full_name\": row[1], \"company\": row[2], \"plan\": row[3], \"credits\": row[4]}})\n            return\n\n        if path == \"/api/mail/send\":\n            sender = (body.get(\"sender\") or \"\").lower().strip()\n            recipient = (body.get(\"recipient\") or \"\").lower().strip()\n            subject = (body.get(\"subject\") or \"\").strip()\n            msg_body = (body.get(\"body\") or \"\").strip()\n            if not recipient or \"@\" not in recipient or not subject or not msg_body:\n                self._send_json(400, {\"error\": \"Completa destinatario valido, asunto y mensaje.\"})\n                return\n            store_internal_email(sender, recipient, subject, msg_body, \"enviado\")\n            self._send_json(200, {\"ok\": True})\n            return\n\n        if path == \"/api/ai/chat\":\n            email = (body.get(\"email\") or \"\").lower().strip()\n            session_id = (body.get(\"session_id\") or \"default\").strip()\n            session_title = (body.get(\"session_title\") or \"Conversacion\").strip()\n            tool = body.get(\"tool\") or \"chat\"\n            prompt = (body.get(\"prompt\") or \"\").strip()\n            if not prompt:\n                self._send_json(400, {\"error\": \"Escribe una solicitud primero.\"})\n                return\n            try:\n                with get_db() as conn:\n                    with conn.cursor() as cur:\n                        cur.execute(\"SELECT email, full_name, company, plan, credits FROM saas_accounts WHERE email = %s\", (email,))\n                        row = cur.fetchone()\n                    if not row:\n                        self._send_json(404, {\"error\": \"Sesion no valida.\"})\n                        return\n                    _, full_name, company, plan, credits = row\n                    if tool not in PLANS.get(plan, PLANS[\"Starter\"])[\"tools\"]:\n                        self._send_json(403, {\"error\": f\"Tu plan {plan} no incluye esta herramienta. Cambia a Pro o Enterprise desde Inicio.\"})\n                        return\n                    if credits \u003c= 0:\n                        self._send_json(402, {\"error\": f\"Sin creditos disponibles en el plan {plan}. Recarga desde Inicio.\"})\n                        return\n\n                    sys_prompt = f\"Eres NubeMex GPT, asistente corporativo de {full_name} ({company}). Responde claro y en espanol.\"\n                    if tool == \"email_gen\":\n                        sys_prompt = f\"Redacta un correo corporativo profesional en espanol firmado por {full_name} ({company}).\"\n                    elif tool == \"exec_summary\":\n                        sys_prompt = f\"Genera un resumen ejecutivo estructurado (Diagnostico, Riesgos y 3 Acciones) para {company}.\"\n\n                    with conn.cursor() as cur:\n                        cur.execute(\n                            \"INSERT INTO saas_messages (email, session_id, session_title, tool, role, content) VALUES (%s, %s, %s, %s, 'user', %s)\",\n                            (email, session_id, session_title, tool, prompt),\n                        )\n                        cur.execute(\n                            \"SELECT role, content FROM saas_messages WHERE email = %s AND session_id = %s ORDER BY id DESC LIMIT 8\",\n                            (email, session_id),\n                        )\n                        history = list(reversed(cur.fetchall()))\n                    conn.commit()\n\n                ollama_msgs = [{\"role\": \"system\", \"content\": sys_prompt}] + [{\"role\": r, \"content\": c} for r, c in history]\n                ai_resp = requests.post(\n                    f\"{OLLAMA_URL}/api/chat\",\n                    json={\"model\": OLLAMA_MODEL, \"messages\": ollama_msgs, \"stream\": False},\n                    timeout=180,\n                )\n                ai_resp.raise_for_status()\n                reply = ai_resp.json()[\"message\"][\"content\"].strip()\n\n                if tool == \"email_gen\":\n                    store_internal_email(\n                        \"ia-redactor@nubemex-ai.local\",\n                        email,\n                        f\"Borrador IA ? {session_title}\",\n                        reply,\n                        \"ia_mail\",\n                    )\n\n                with get_db() as conn:\n                    with conn.cursor() as cur:\n                        cur.execute(\n                            \"INSERT INTO saas_messages (email, session_id, session_title, tool, role, content, model_used) VALUES (%s, %s, %s, %s, 'assistant', %s, %s)\",\n                            (email, session_id, session_title, tool, reply, OLLAMA_MODEL),\n                        )\n                        cur.execute(\n                            \"UPDATE saas_accounts SET credits = GREATEST(credits - 1, 0) WHERE email = %s RETURNING email, full_name, company, plan, credits\",\n                            (email,),\n                        )\n                        updated = cur.fetchone()\n                    conn.commit()\n\n                self._send_json(200, {\n                    \"reply\": reply,\n                    \"user\": {\"email\": updated[0], \"full_name\": updated[1], \"company\": updated[2], \"plan\": updated[3], \"credits\": updated[4]},\n                })\n            except Exception as exc:\n                self._send_json(500, {\"error\": str(exc)})\n            return\n\n        self._send_json(404, {\"error\": \"Not found\"})\n\n    def log_message(self, format, *args):\n        return\n\n\nif __name__ == \"__main__\":\n    init_schema()\n    ThreadingHTTPServer((\"0.0.0.0\", WEB_PORT), Handler).serve_forever()\n"},"kind":"ConfigMap","metadata":{"annotations":{},"creationTimestamp":null,"name":"web-demo-code","namespace":"ai-apps"}}
+  creationTimestamp: "2026-12-04T09:46:08Z"
+  name: web-demo-code
+  namespace: ai-apps
+  resourceVersion: "80205"
+  uid: c28c7d32-3b7b-4931-a738-0b8dd7d005d3
