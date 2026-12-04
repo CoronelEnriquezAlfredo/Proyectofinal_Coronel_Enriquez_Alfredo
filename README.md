@@ -13,7 +13,7 @@
 ## 👤 Autor y Datos del Proyecto
 
 * **Nombre:** Alfredo Coronel Enríquez
-* **Fecha de nacimiento:** 24 de noviembre de 2003
+* **Número de cuenta:** 319028414
 * **GitHub:** `CoronelEnriquezAlfredo`
 * **Institución y carrera:** Ingeniería en Computación — Facultad de Ingeniería, Universidad Nacional Autónoma de México (UNAM)
 * **Repositorio:** `Proyectofinal_Coronel_Enriquez_Alfredo` / `nubemex-ai-studio`
